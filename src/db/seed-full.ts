@@ -2,7 +2,9 @@ import dotenv from 'dotenv';
 import { Pool } from 'pg';
 import bcrypt from 'bcryptjs';
 
-dotenv.config();
+if (!process.env.DATABASE_URL) {
+  dotenv.config();
+}
 
 const pool = new Pool(
   process.env.DATABASE_URL

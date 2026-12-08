@@ -65,6 +65,7 @@ router.post(
 
       res.json({
         message: 'Login successful',
+        token,
         user: {
           id: user.id,
           email: user.email,

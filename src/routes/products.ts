@@ -145,4 +145,26 @@ router.patch(
   }
 );
 
+// DELETE /api/products/:id — delete (auth required)
+router.delete(
+  '/:id',
+  authenticateToken,
+  [param('id').isUUID()],
+  handleValidationErrors,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await pool.query(
+        'DELETE FROM products WHERE id = $1 RETURNING id',
+        [req.params.id]
+      );
+      if (result.rows.length === 0) {
+        return next(createError('Product not found', 404));
+      }
+      res.json({ message: 'Product deleted', id: result.rows[0].id });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 export default router;

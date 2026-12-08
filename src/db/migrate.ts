@@ -1,7 +1,10 @@
 import dotenv from 'dotenv';
 import { Pool } from 'pg';
 
-dotenv.config();
+// Only load .env if DATABASE_URL is not already set (i.e. not in production)
+if (!process.env.DATABASE_URL) {
+  dotenv.config();
+}
 
 const pool = new Pool(
   process.env.DATABASE_URL
