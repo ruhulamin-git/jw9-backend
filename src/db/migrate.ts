@@ -154,6 +154,11 @@ const migration = `
   CREATE INDEX IF NOT EXISTS idx_products_slug ON products(slug);
   CREATE INDEX IF NOT EXISTS idx_events_event_date ON events(event_date);
   CREATE INDEX IF NOT EXISTS idx_press_stats_display_order ON press_stats(display_order);
+
+  -- Add tags and language to articles (safe if already exists)
+  ALTER TABLE articles ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT ARRAY[]::TEXT[];
+  ALTER TABLE articles ADD COLUMN IF NOT EXISTS language VARCHAR(10) DEFAULT 'en';
+  CREATE INDEX IF NOT EXISTS idx_articles_tags ON articles USING GIN(tags);
 `;
 
 async function migrate() {
