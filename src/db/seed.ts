@@ -2,49 +2,56 @@ import dotenv from 'dotenv';
 import { Pool } from 'pg';
 import bcrypt from 'bcryptjs';
 
-dotenv.config();
+if (!process.env.DATABASE_URL) {
+  dotenv.config();
+}
 
-// Create pool after dotenv loads
-const pool = new Pool({
-  host: process.env.DB_HOST || 'localhost',
-  port: parseInt(process.env.DB_PORT || '5432'),
-  database: process.env.DB_NAME || 'jw9',
-  user: process.env.DB_USER || 'postgres',
-  ...(process.env.DB_PASSWORD && { password: process.env.DB_PASSWORD }),
-  max: 20,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 2000,
-});
+const pool = new Pool(
+  process.env.DATABASE_URL
+    ? {
+        connectionString: process.env.DATABASE_URL,
+        ssl: { rejectUnauthorized: false },
+      }
+    : {
+        host: process.env.DB_HOST || 'localhost',
+        port: parseInt(process.env.DB_PORT || '5432'),
+        database: process.env.DB_NAME || 'jw9',
+        user: process.env.DB_USER || 'postgres',
+        ...(process.env.DB_PASSWORD && { password: process.env.DB_PASSWORD }),
+        max: 20,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 5000,
+      }
+);
 
-async function seed() {
+async function seedOnce() {
   const client = await pool.connect();
-  
-  try {
-    console.log('🌱 Starting production database seed...');
 
-    // Create admin user
-    const adminPassword = await bcrypt.hash('admin123', 12);
+  try {
+    // Safety guard: never re-seed or modify data if an admin already exists
+    const existing = await client.query<{ cnt: number }>(
+      'SELECT COUNT(*)::int AS cnt FROM admin_users'
+    );
+
+    if ((existing.rows[0]?.cnt ?? 0) > 0) {
+      console.log('⏭️  Database already seeded (admin account exists). Skipping seed.');
+      return;
+    }
+
+    const email = (process.env.INITIAL_ADMIN_EMAIL || 'admin@jw9.us').trim().toLowerCase();
+    const password = process.env.INITIAL_ADMIN_PASSWORD || 'admin123';
+    const name = (process.env.INITIAL_ADMIN_NAME || 'Admin User').trim();
+
+    const adminPassword = await bcrypt.hash(password, 12);
     await client.query(
       `INSERT INTO admin_users (email, password_hash, name, role)
        VALUES ($1, $2, $3, 'admin')
        ON CONFLICT (email) DO NOTHING`,
-      ['admin@jw9.us', adminPassword, 'Admin User']
+      [email, adminPassword, name]
     );
-    console.log('✅ Admin user created');
 
-    console.log('\n🎉 PRODUCTION DATABASE SEEDED SUCCESSFULLY!');
-    console.log('\n📊 Summary:');
-    console.log('   - Admin user created');
-    console.log('   - Database ready for production content');
-    console.log('\n📝 Admin Login:');
-    console.log('   Email: admin@jw9.us');
-    console.log('   Password: admin123');
-    console.log('\n🌐 Frontend: http://localhost:3000');
-    console.log('🔌 Backend API: http://localhost:4000');
-    console.log('\n💡 Next steps:');
-    console.log('   - Create authors from admin dashboard');
-    console.log('   - Start publishing articles with Haiti (grenadye) and World Football (laliga) tags');
-    
+    console.log('✅ Initial Super Admin created (one-time seed complete).');
+    console.log(`   Email: ${email}`);
   } catch (err) {
     console.error('❌ Seed failed:', err);
     throw err;
@@ -54,4 +61,7 @@ async function seed() {
   }
 }
 
-seed();
+seedOnce().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
