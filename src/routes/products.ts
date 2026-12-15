@@ -4,6 +4,7 @@ import pool from '../db/pool';
 import { authenticateToken } from '../middleware/auth';
 import { getPagination, buildPaginatedResponse } from '../utils/pagination';
 import { createError } from '../middleware/errorHandler';
+import { isValidUUID } from '../utils/sections';
 
 const router = Router();
 
@@ -47,14 +48,16 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
   }
 });
 
-// GET /api/products/:slug
+// GET /api/products/:identifier (supports UUID or slug)
 router.get(
-  '/:slug',
-  [param('slug').isString().trim().notEmpty()],
+  '/:identifier',
+  [param('identifier').isString().trim().notEmpty()],
   handleValidationErrors,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const result = await pool.query('SELECT * FROM products WHERE slug = $1', [req.params.slug]);
+      const identifier = String(req.params.identifier);
+      const whereField = isValidUUID(identifier) ? 'id = $1' : 'slug = $1';
+      const result = await pool.query(`SELECT * FROM products WHERE ${whereField}`, [identifier]);
 
       if (result.rows.length === 0) {
         return next(createError('Product not found', 404));

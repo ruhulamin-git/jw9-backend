@@ -7,8 +7,9 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "db:migrate": "ts-node src/db/migrate.ts",
+    "db:migrate:prod": "node dist/db/migrate.js",
     "db:seed": "ts-node src/db/seed-full.ts",
-    "render:start": "npm run build && node dist/index.js"
+    "render:start": "npm run build && node dist/db/migrate.js && node dist/index.js"
   },
   "keywords": [],
   "author": "",

@@ -12,6 +12,8 @@ export interface Author {
 }
 
 export type ArticleCategory = 'NEWS' | 'INTERVIEWS' | 'ANALYSIS';
+export type ArticleSection = 'haiti' | 'world' | 'general';
+export type ArticleStatus = 'published' | 'draft';
 
 export interface Source {
   title: string;
@@ -26,6 +28,11 @@ export interface Article {
   excerpt: string | null;
   content: string;
   category: ArticleCategory;
+  section: ArticleSection;
+  subsection: string | null;
+  status: ArticleStatus;
+  tags: string[];
+  language: string;
   cover_image: string | null;
   image_caption: string | null;
   image_credit: string | null;

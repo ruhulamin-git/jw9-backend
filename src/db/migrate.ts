@@ -17,7 +17,7 @@ const pool = new Pool(
         port: parseInt(process.env.DB_PORT || '5432'),
         database: process.env.DB_NAME || 'jw9',
         user: process.env.DB_USER || 'postgres',
-        password: process.env.DB_PASSWORD || '',
+        ...(process.env.DB_PASSWORD && { password: process.env.DB_PASSWORD }),
       }
 );
 
@@ -144,6 +144,14 @@ const migration = `
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
   );
 
+  -- Live ticker items table
+  CREATE TABLE IF NOT EXISTS ticker_items (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    text VARCHAR(240) NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS idx_ticker_items_created_at ON ticker_items(created_at DESC);
+
   -- Create indexes for performance
   CREATE INDEX IF NOT EXISTS idx_articles_slug ON articles(slug);
   CREATE INDEX IF NOT EXISTS idx_articles_category ON articles(category);
@@ -155,10 +163,16 @@ const migration = `
   CREATE INDEX IF NOT EXISTS idx_events_event_date ON events(event_date);
   CREATE INDEX IF NOT EXISTS idx_press_stats_display_order ON press_stats(display_order);
 
-  -- Add tags and language to articles (safe if already exists)
+  -- Add tags, language, section, subsection, and status to articles (safe if already exists)
   ALTER TABLE articles ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT ARRAY[]::TEXT[];
   ALTER TABLE articles ADD COLUMN IF NOT EXISTS language VARCHAR(10) DEFAULT 'en';
+  ALTER TABLE articles ADD COLUMN IF NOT EXISTS section VARCHAR(50) DEFAULT 'general';
+  ALTER TABLE articles ADD COLUMN IF NOT EXISTS subsection VARCHAR(100);
+  ALTER TABLE articles ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'published';
   CREATE INDEX IF NOT EXISTS idx_articles_tags ON articles USING GIN(tags);
+  CREATE INDEX IF NOT EXISTS idx_articles_section ON articles(section);
+  CREATE INDEX IF NOT EXISTS idx_articles_subsection ON articles(subsection);
+  CREATE INDEX IF NOT EXISTS idx_articles_status ON articles(status);
 `;
 
 async function migrate() {

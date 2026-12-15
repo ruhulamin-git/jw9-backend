@@ -16,23 +16,34 @@ import authRouter from './routes/auth';
 import contactRouter from './routes/contact';
 import ordersRouter from './routes/orders';
 import { errorHandler, notFound } from './middleware/errorHandler';
+import { authenticateToken } from './middleware/auth';
+import { initTickerIO, getTickerItems, broadcastBreakingNews, deleteTickerItem } from './utils/ticker';
+import { isValidUUID } from './utils/sections';
 
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
 
+const envOrigins = (process.env.FRONTEND_URL || '')
+  .split(',')
+  .map((u) => u.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
 const allowedOrigins = [
-  process.env.FRONTEND_URL || 'http://localhost:3000',
+  ...envOrigins,
   'http://localhost:3000',
   'http://localhost:3001',
 ];
-// Allow all vercel.app subdomains automatically
+// Allow all vercel.app / railway.app / onrender.com subdomains automatically
 const corsOptions = {
   origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
     if (!origin) return callback(null, true); // server-to-server / curl
+    const normalized = origin.replace(/\/+$/, '');
     if (
-      allowedOrigins.includes(origin) ||
-      /\.vercel\.app$/.test(origin) ||
-      /\.railway\.app$/.test(origin)
+      allowedOrigins.includes(normalized) ||
+      /\.vercel\.app$/.test(normalized) ||
+      /\.railway\.app$/.test(normalized) ||
+      /\.onrender\.com$/.test(normalized)
     ) {
       callback(null, true);
     } else {
@@ -46,6 +57,7 @@ const corsOptions = {
 const io = new SocketIOServer(server, {
   cors: { ...corsOptions, methods: ['GET', 'POST'] },
 });
+initTickerIO(io);
 
 // Middleware
 app.use(cors(corsOptions));
@@ -70,40 +82,63 @@ app.use('/api/press-stats', pressStatsRouter);
 app.use('/api/contact', contactRouter);
 app.use('/api/orders', ordersRouter);
 
-// Socket.io — Breaking News Ticker
-const breakingNewsFeed: { id: string; text: string; timestamp: string }[] = [
-  { id: '1', text: 'BREAKING: Real Madrid complete historic Champions League comeback against Manchester City', timestamp: new Date().toISOString() },
-  { id: '2', text: 'TRANSFER EXCLUSIVE: Kylian Mbappé opens up about PSG future in JW9 interview', timestamp: new Date().toISOString() },
-  { id: '3', text: 'MATCH REPORT: Arsenal 3-1 Tottenham — Gunners maintain title charge with North London Derby victory', timestamp: new Date().toISOString() },
-  { id: '4', text: 'BREAKING: Barcelona confirm €40M signing of Brazilian wonderkid Gabriel Santos from Palmeiras', timestamp: new Date().toISOString() },
-  { id: '5', text: 'EXCLUSIVE: Manchester United plan €80M midfield overhaul ahead of summer transfer window', timestamp: new Date().toISOString() },
-  { id: '6', text: 'INJURY UPDATE: Liverpool confirm Mohamed Salah to miss next three matches with hamstring strain', timestamp: new Date().toISOString() },
-  { id: '7', text: 'BREAKING: Bayern Munich clinch 12th consecutive Bundesliga title with victory over Dortmund', timestamp: new Date().toISOString() },
-  { id: '8', text: 'TRANSFER: Chelsea complete British record £105M signing of Moisés Caicedo from Brighton', timestamp: new Date().toISOString() },
-];
+// Live Breaking News Ticker API
+app.get('/api/ticker', async (req, res, next) => {
+  try {
+    const raw = req.query.raw === 'true';
+    const items = await getTickerItems(15, !raw);
+    res.json(items);
+  } catch (err) {
+    next(err);
+  }
+});
 
-io.on('connection', (socket) => {
+app.post('/api/ticker', authenticateToken, async (req, res, next) => {
+  try {
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!text || text.length > 240) {
+      res.status(400).json({ error: 'Headline text is required (max 240 characters)' });
+      return;
+    }
+    const item = await broadcastBreakingNews(text);
+    res.status(201).json(item);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/ticker/:id', authenticateToken, async (req, res, next) => {
+  try {
+    const id = String(req.params.id);
+    if (!isValidUUID(id)) {
+      res.status(400).json({ error: 'Invalid ticker id' });
+      return;
+    }
+    const deleted = await deleteTickerItem(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Ticker item not found' });
+      return;
+    }
+    res.json({ message: 'Ticker item deleted', id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Socket.io — Breaking News Ticker
+io.on('connection', async (socket) => {
   console.log(`✅ Client connected: ${socket.id}`);
 
   // Send current feed to new connection
-  socket.emit('ticker:init', breakingNewsFeed.slice(-10));
+  const feed = await getTickerItems(10, true);
+  socket.emit('ticker:init', feed);
 
   socket.on('disconnect', () => {
     console.log(`❌ Client disconnected: ${socket.id}`);
   });
 });
 
-// Expose a function to broadcast breaking news (called by admin endpoints or manually)
-export function broadcastBreakingNews(headline: string) {
-  const item = {
-    id: Date.now().toString(),
-    text: headline,
-    timestamp: new Date().toISOString(),
-  };
-  breakingNewsFeed.push(item);
-  if (breakingNewsFeed.length > 50) breakingNewsFeed.shift();
-  io.emit('ticker:update', item);
-}
+export { broadcastBreakingNews };
 
 // 404 and error handlers (must be last)
 app.use(notFound);

@@ -3,6 +3,7 @@ import { body, param, validationResult } from 'express-validator';
 import pool from '../db/pool';
 import { authenticateToken } from '../middleware/auth';
 import { createError } from '../middleware/errorHandler';
+import { isValidUUID } from '../utils/sections';
 
 const router = Router();
 
@@ -18,25 +19,35 @@ function handleValidationErrors(req: Request, res: Response, next: NextFunction)
 // GET /api/authors
 router.get('/', async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const result = await pool.query(
-      'SELECT id, name, slug, role, bio, avatar_url, social_links, credentials, created_at FROM authors ORDER BY name ASC'
-    );
+    const result = await pool.query(`
+      SELECT
+        au.id, au.name, au.slug, au.role, au.bio, au.avatar_url,
+        au.social_links, au.credentials, au.created_at,
+        COUNT(a.id)::int AS article_count
+      FROM authors au
+      LEFT JOIN articles a ON a.author_id = au.id
+      GROUP BY au.id
+      ORDER BY au.name ASC
+    `);
     res.json(result.rows);
   } catch (err) {
     next(err);
   }
 });
 
-// GET /api/authors/:slug
+// GET /api/authors/:identifier (supports both UUID and slug)
 router.get(
-  '/:slug',
-  [param('slug').isString().trim().notEmpty()],
+  '/:identifier',
+  [param('identifier').isString().trim().notEmpty()],
   handleValidationErrors,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const identifier = String(req.params.identifier);
+      const whereField = isValidUUID(identifier) ? 'id = $1' : 'slug = $1';
+
       const authorResult = await pool.query(
-        'SELECT id, name, slug, role, bio, avatar_url, social_links, credentials, created_at FROM authors WHERE slug = $1',
-        [req.params.slug]
+        `SELECT id, name, slug, role, bio, avatar_url, social_links, credentials, created_at FROM authors WHERE ${whereField}`,
+        [identifier]
       );
 
       if (authorResult.rows.length === 0) {
@@ -46,8 +57,9 @@ router.get(
       const author = authorResult.rows[0];
 
       const articlesResult = await pool.query(
-        `SELECT id, title, slug, excerpt, category, cover_image, is_featured, published_at
-         FROM articles WHERE author_id = $1
+        `SELECT id, title, slug, excerpt, category, section, subsection, cover_image, is_featured, published_at
+         FROM articles
+         WHERE author_id = $1 AND COALESCE(status, 'published') = 'published'
          ORDER BY published_at DESC LIMIT 10`,
         [author.id]
       );
@@ -134,7 +146,32 @@ router.patch(
       }
 
       res.json(result.rows[0]);
-    } catch (err) {
+    } catch (err: unknown) {
+      if ((err as { code?: string }).code === '23505') {
+        return next(createError('An author with this slug already exists', 409));
+      }
+      next(err);
+    }
+  }
+);
+
+// DELETE /api/authors/:id — delete (auth required)
+router.delete(
+  '/:id',
+  authenticateToken,
+  [param('id').isUUID()],
+  handleValidationErrors,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await pool.query('DELETE FROM authors WHERE id = $1 RETURNING id', [req.params.id]);
+      if (result.rows.length === 0) {
+        return next(createError('Author not found', 404));
+      }
+      res.json({ message: 'Author deleted', id: result.rows[0].id });
+    } catch (err: unknown) {
+      if ((err as { code?: string }).code === '23503') {
+        return next(createError('Cannot delete author with existing articles. Reassign or delete their articles first.', 409));
+      }
       next(err);
     }
   }

@@ -1,10 +1,22 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { body, param, query, validationResult } from 'express-validator';
+import jwt from 'jsonwebtoken';
 import pool from '../db/pool';
 import { authenticateToken } from '../middleware/auth';
 import { getPagination, buildPaginatedResponse } from '../utils/pagination';
 import { createError } from '../middleware/errorHandler';
 import { ArticleCategory } from '../types';
+import {
+  ALL_HAITI_SUBSECTIONS,
+  ALL_HAITI_TAGS,
+  ALL_WORLD_SUBSECTIONS,
+  ALL_WORLD_TAGS,
+  getTagsForSubsection,
+  inferSectionAndSubsection,
+  isValidUUID,
+  normalizeTags,
+} from '../utils/sections';
+import { broadcastBreakingNews } from '../utils/ticker';
 
 const router = Router();
 
@@ -17,6 +29,18 @@ function handleValidationErrors(req: Request, res: Response, next: NextFunction)
   next();
 }
 
+function isRequestAuthenticated(req: Request): boolean {
+  const token = req.cookies?.jw9_token || req.headers.authorization?.replace('Bearer ', '');
+  const secret = process.env.JWT_SECRET;
+  if (!token || !secret) return false;
+  try {
+    jwt.verify(token, secret);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function mapArticleRow(row: Record<string, unknown>) {
   return {
     id: row.id,
@@ -24,6 +48,9 @@ function mapArticleRow(row: Record<string, unknown>) {
     slug: row.slug,
     excerpt: row.excerpt,
     category: row.category,
+    section: row.section || 'general',
+    subsection: row.subsection || null,
+    status: row.status || 'published',
     cover_image: row.cover_image,
     image_caption: row.image_caption,
     image_credit: row.image_credit,
@@ -31,6 +58,7 @@ function mapArticleRow(row: Record<string, unknown>) {
     tags: row.tags || [],
     language: row.language || 'en',
     published_at: row.published_at,
+    updated_at: row.updated_at,
     author: {
       id: row.author_id,
       name: row.author_name,
@@ -42,14 +70,97 @@ function mapArticleRow(row: Record<string, unknown>) {
   };
 }
 
+// GET /api/articles/stats — live section & subsection breakdown for admin
+router.get('/stats', authenticateToken, async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const [summaryRes, haitiSubRes, worldSubRes, categoryRes] = await Promise.all([
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE COALESCE(status, 'published') = 'published')::int AS published,
+          COUNT(*) FILTER (WHERE status = 'draft')::int AS draft,
+          COUNT(*) FILTER (WHERE is_featured = true)::int AS featured,
+          COUNT(*) FILTER (WHERE published_at >= NOW() - INTERVAL '7 days')::int AS this_week,
+          COUNT(*) FILTER (WHERE section = 'haiti' OR (COALESCE(section, 'general') = 'general' AND tags && $1::text[]))::int AS haiti_total,
+          COUNT(*) FILTER (WHERE (section = 'haiti' OR (COALESCE(section, 'general') = 'general' AND tags && $1::text[])) AND COALESCE(status, 'published') = 'published')::int AS haiti_published,
+          COUNT(*) FILTER (WHERE (section = 'haiti' OR (COALESCE(section, 'general') = 'general' AND tags && $1::text[])) AND status = 'draft')::int AS haiti_draft,
+          COUNT(*) FILTER (WHERE section = 'world' OR (COALESCE(section, 'general') = 'general' AND tags && $2::text[]))::int AS world_total,
+          COUNT(*) FILTER (WHERE (section = 'world' OR (COALESCE(section, 'general') = 'general' AND tags && $2::text[])) AND COALESCE(status, 'published') = 'published')::int AS world_published,
+          COUNT(*) FILTER (WHERE (section = 'world' OR (COALESCE(section, 'general') = 'general' AND tags && $2::text[])) AND status = 'draft')::int AS world_draft
+        FROM articles
+      `, [ALL_HAITI_TAGS, ALL_WORLD_TAGS]),
+      Promise.all(
+        ALL_HAITI_SUBSECTIONS.map(async (sub) => {
+          const tags = getTagsForSubsection(sub);
+          const r = await pool.query(
+            `SELECT COUNT(*)::int AS count FROM articles WHERE subsection = $1 OR (subsection IS NULL AND tags && $2::text[])`,
+            [sub, tags]
+          );
+          return [sub, r.rows[0].count] as const;
+        })
+      ),
+      Promise.all(
+        ALL_WORLD_SUBSECTIONS.map(async (sub) => {
+          const tags = getTagsForSubsection(sub);
+          const r = await pool.query(
+            `SELECT COUNT(*)::int AS count FROM articles WHERE subsection = $1 OR (subsection IS NULL AND tags && $2::text[])`,
+            [sub, tags]
+          );
+          return [sub, r.rows[0].count] as const;
+        })
+      ),
+      pool.query(`
+        SELECT category, COUNT(*)::int AS count
+        FROM articles
+        GROUP BY category
+      `),
+    ]);
+
+    const s = summaryRes.rows[0];
+    const categories: Record<string, number> = { NEWS: 0, INTERVIEWS: 0, ANALYSIS: 0 };
+    for (const row of categoryRes.rows) {
+      categories[row.category] = row.count;
+    }
+
+    res.json({
+      total: s.total,
+      published: s.published,
+      draft: s.draft,
+      featured: s.featured,
+      thisWeek: s.this_week,
+      haiti: {
+        total: s.haiti_total,
+        published: s.haiti_published,
+        draft: s.haiti_draft,
+        subsections: Object.fromEntries(haitiSubRes),
+      },
+      world: {
+        total: s.world_total,
+        published: s.world_published,
+        draft: s.world_draft,
+        subsections: Object.fromEntries(worldSubRes),
+      },
+      categories,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/articles
 router.get(
   '/',
   [
     query('category').optional().isIn(['NEWS', 'INTERVIEWS', 'ANALYSIS']),
+    query('section').optional().isIn(['haiti', 'world', 'general']),
+    query('subsection').optional().isString(),
+    query('status').optional().isIn(['published', 'draft', 'all']),
     query('featured').optional().isBoolean(),
     query('tag').optional().isString(),
+    query('tags').optional().isString(),
     query('language').optional().isString(),
+    query('search').optional().isString(),
+    query('sort').optional().isIn(['newest', 'oldest', 'updated', 'title']),
     query('page').optional().isInt({ min: 1 }),
     query('limit').optional().isInt({ min: 1, max: 100 }),
   ],
@@ -58,23 +169,99 @@ router.get(
     try {
       const { page, limit, offset } = getPagination(req);
       const category = req.query.category as ArticleCategory | undefined;
-      const featured  = req.query.featured as string | undefined;
-      const tag       = req.query.tag as string | undefined;
-      const language  = req.query.language as string | undefined;
+      const section = req.query.section as string | undefined;
+      const subsection = req.query.subsection as string | undefined;
+      const requestedStatus = req.query.status as string | undefined;
+      const featured = req.query.featured as string | undefined;
+      const tag = req.query.tag as string | undefined;
+      const tagsParam = req.query.tags as string | undefined;
+      const language = req.query.language as string | undefined;
+      const search = (req.query.search as string | undefined)?.trim();
+      const sort = (req.query.sort as string | undefined) || 'newest';
+
+      const isAdmin = isRequestAuthenticated(req);
+      const effectiveStatus = isAdmin ? (requestedStatus || 'published') : 'published';
 
       const conditions: string[] = [];
       const params: unknown[] = [];
       let idx = 1;
 
-      if (category)  { conditions.push(`a.category = $${idx++}`);    params.push(category); }
-      if (featured !== undefined) { conditions.push(`a.is_featured = $${idx++}`); params.push(featured === 'true'); }
-      if (tag)       { conditions.push(`$${idx++} = ANY(a.tags)`);   params.push(tag); }
-      if (language)  { conditions.push(`a.language = $${idx++}`);    params.push(language); }
+      if (effectiveStatus !== 'all') {
+        if (effectiveStatus === 'published') {
+          conditions.push(`COALESCE(a.status, 'published') = 'published'`);
+        } else {
+          conditions.push(`a.status = $${idx++}`);
+          params.push(effectiveStatus);
+        }
+      }
+
+      if (category) {
+        conditions.push(`a.category = $${idx++}`);
+        params.push(category);
+      }
+
+      if (section === 'haiti') {
+        conditions.push(`(a.section = 'haiti' OR (COALESCE(a.section, 'general') = 'general' AND a.tags && $${idx++}::text[]))`);
+        params.push(ALL_HAITI_TAGS);
+      } else if (section === 'world') {
+        conditions.push(`(a.section = 'world' OR (COALESCE(a.section, 'general') = 'general' AND a.tags && $${idx++}::text[]))`);
+        params.push(ALL_WORLD_TAGS);
+      } else if (section === 'general') {
+        conditions.push(`COALESCE(a.section, 'general') = 'general'`);
+      }
+
+      if (subsection) {
+        const subKey = subsection.trim().toLowerCase();
+        const subTags = getTagsForSubsection(subKey);
+        conditions.push(`(a.subsection = $${idx++} OR (a.subsection IS NULL AND a.tags && $${idx++}::text[]))`);
+        params.push(subKey, subTags);
+      }
+
+      if (featured !== undefined) {
+        conditions.push(`a.is_featured = $${idx++}`);
+        params.push(featured === 'true');
+      }
+
+      if (tag) {
+        const tagKey = tag.trim().toLowerCase();
+        conditions.push(`($${idx++} = ANY(a.tags) OR a.subsection = $${idx++})`);
+        params.push(tagKey, tagKey);
+      }
+
+      if (tagsParam) {
+        const list = tagsParam
+          .split(',')
+          .map((t) => t.trim().toLowerCase())
+          .filter(Boolean);
+        if (list.length > 0) {
+          conditions.push(`(a.tags && $${idx++}::text[] OR a.subsection = ANY($${idx++}::text[]))`);
+          params.push(list, list);
+        }
+      }
+
+      if (language) {
+        conditions.push(`a.language = $${idx++}`);
+        params.push(language);
+      }
+
+      if (search) {
+        conditions.push(`(a.title ILIKE $${idx} OR COALESCE(a.excerpt, '') ILIKE $${idx} OR a.slug ILIKE $${idx})`);
+        params.push(`%${search}%`);
+        idx++;
+      }
 
       const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
+      const orderByMap: Record<string, string> = {
+        newest: 'a.published_at DESC',
+        oldest: 'a.published_at ASC',
+        updated: 'a.updated_at DESC',
+        title: 'a.title ASC',
+      };
+      const orderBy = orderByMap[sort] || 'a.published_at DESC';
+
       const countResult = await pool.query(`SELECT COUNT(*) FROM articles a ${whereClause}`, params);
-      const total = parseInt(countResult.rows[0].count);
+      const total = parseInt(countResult.rows[0].count, 10);
 
       const dataResult = await pool.query(
         `SELECT a.*,
@@ -84,23 +271,67 @@ router.get(
          FROM articles a
          LEFT JOIN authors au ON a.author_id = au.id
          ${whereClause}
-         ORDER BY a.published_at DESC
+         ORDER BY ${orderBy}
          LIMIT $${idx++} OFFSET $${idx++}`,
         [...params, limit, offset]
       );
 
       res.json(buildPaginatedResponse(dataResult.rows.map(mapArticleRow), total, page, limit));
-    } catch (err) { next(err); }
+    } catch (err) {
+      next(err);
+    }
   }
 );
 
-// GET /api/articles/:slug
-router.get(
-  '/:slug',
-  [param('slug').isString().trim().notEmpty()],
+// POST /api/articles/bulk — bulk admin actions (publish, draft, feature, unfeature, delete)
+router.post(
+  '/bulk',
+  authenticateToken,
+  [
+    body('ids').isArray({ min: 1 }),
+    body('ids.*').isUUID(),
+    body('action').isIn(['publish', 'draft', 'feature', 'unfeature', 'delete']),
+  ],
   handleValidationErrors,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const { ids, action } = req.body as { ids: string[]; action: string };
+
+      if (action === 'delete') {
+        const r = await pool.query('DELETE FROM articles WHERE id = ANY($1::uuid[]) RETURNING id', [ids]);
+        res.json({ message: `Deleted ${r.rowCount} article(s)`, affected: r.rowCount });
+        return;
+      }
+
+      const queryMap: Record<string, string> = {
+        publish: `UPDATE articles SET status = 'published', updated_at = NOW() WHERE id = ANY($1::uuid[]) RETURNING id`,
+        draft: `UPDATE articles SET status = 'draft', updated_at = NOW() WHERE id = ANY($1::uuid[]) RETURNING id`,
+        feature: `UPDATE articles SET is_featured = true, updated_at = NOW() WHERE id = ANY($1::uuid[]) RETURNING id`,
+        unfeature: `UPDATE articles SET is_featured = false, updated_at = NOW() WHERE id = ANY($1::uuid[]) RETURNING id`,
+      };
+
+      const r = await pool.query(queryMap[action], [ids]);
+      res.json({ message: `Updated ${r.rowCount} article(s)`, affected: r.rowCount });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// GET /api/articles/:identifier — supports both UUID (for admin edit) and slug (for public pages)
+router.get(
+  '/:identifier',
+  [param('identifier').isString().trim().notEmpty()],
+  handleValidationErrors,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const identifier = String(req.params.identifier);
+      const isUuid = isValidUUID(identifier);
+      const isAdmin = isRequestAuthenticated(req);
+
+      const whereField = isUuid ? 'a.id = $1' : 'a.slug = $1';
+      const statusGuard = isAdmin ? '' : ` AND COALESCE(a.status, 'published') = 'published'`;
+
       const result = await pool.query(
         `SELECT a.*,
           au.id as au_id, au.name as au_name, au.slug as au_slug,
@@ -108,27 +339,45 @@ router.get(
           au.social_links as au_social_links, au.credentials as au_credentials
          FROM articles a
          LEFT JOIN authors au ON a.author_id = au.id
-         WHERE a.slug = $1`,
-        [req.params.slug]
+         WHERE ${whereField}${statusGuard}`,
+        [identifier]
       );
       if (result.rows.length === 0) return next(createError('Article not found', 404));
 
       const row = result.rows[0];
       res.json({
-        id: row.id, title: row.title, slug: row.slug, excerpt: row.excerpt,
-        content: row.content, category: row.category,
-        cover_image: row.cover_image, image_caption: row.image_caption,
-        image_credit: row.image_credit, sources: row.sources,
-        is_featured: row.is_featured, tags: row.tags || [],
+        id: row.id,
+        title: row.title,
+        slug: row.slug,
+        excerpt: row.excerpt,
+        content: row.content,
+        category: row.category,
+        section: row.section || 'general',
+        subsection: row.subsection || null,
+        status: row.status || 'published',
+        cover_image: row.cover_image,
+        image_caption: row.image_caption,
+        image_credit: row.image_credit,
+        sources: row.sources || [],
+        is_featured: row.is_featured,
+        tags: row.tags || [],
         language: row.language || 'en',
-        published_at: row.published_at, updated_at: row.updated_at,
+        published_at: row.published_at,
+        updated_at: row.updated_at,
         author: {
-          id: row.au_id, name: row.au_name, slug: row.au_slug,
-          role: row.au_role, bio: row.au_bio, avatar_url: row.au_avatar_url,
-          social_links: row.au_social_links, credentials: row.au_credentials,
+          id: row.au_id,
+          name: row.au_name,
+          slug: row.au_slug,
+          role: row.au_role,
+          bio: row.au_bio,
+          avatar_url: row.au_avatar_url,
+          social_links: row.au_social_links,
+          credentials: row.au_credentials,
         },
       });
-    } catch (err) { next(err); }
+    } catch (err) {
+      next(err);
+    }
   }
 );
 
@@ -141,15 +390,20 @@ router.post(
     body('slug').isString().trim().notEmpty().isLength({ max: 500 }),
     body('content').isString().notEmpty(),
     body('category').isIn(['NEWS', 'INTERVIEWS', 'ANALYSIS']),
-    body('author_id').isUUID(),
-    body('excerpt').optional().isString(),
-    body('cover_image').optional().isString(),
-    body('image_caption').optional().isString(),
-    body('image_credit').optional().isString(),
+    body('author_id').isUUID().withMessage('Please select a valid author'),
+    body('section').optional({ nullable: true }).isIn(['haiti', 'world', 'general']),
+    body('subsection').optional({ nullable: true }).isString().isLength({ max: 100 }),
+    body('status').optional().isIn(['published', 'draft']),
+    body('excerpt').optional({ nullable: true }).isString(),
+    body('cover_image').optional({ nullable: true }).isString(),
+    body('image_caption').optional({ nullable: true }).isString(),
+    body('image_credit').optional({ nullable: true }).isString(),
     body('sources').optional().isArray(),
     body('is_featured').optional().isBoolean(),
     body('tags').optional().isArray(),
     body('language').optional().isString().isLength({ max: 10 }),
+    body('published_at').optional({ nullable: true }).isISO8601(),
+    body('broadcast_ticker').optional().isBoolean(),
   ],
   handleValidationErrors,
   async (req: Request, res: Response, next: NextFunction) => {
@@ -157,22 +411,67 @@ router.post(
       const {
         title, slug, excerpt, content, category, cover_image,
         image_caption, image_credit, sources, author_id,
-        is_featured, tags, language,
+        is_featured, tags, language, published_at,
+        section: rawSection, subsection: rawSubsection, status: rawStatus,
+        broadcast_ticker,
       } = req.body;
+
+      // Verify author exists
+      const authorCheck = await pool.query('SELECT id FROM authors WHERE id = $1', [author_id]);
+      if (authorCheck.rows.length === 0) {
+        return next(createError('Selected author does not exist', 400));
+      }
+
+      const { section, subsection, syncedTags } = inferSectionAndSubsection(
+        rawSection,
+        rawSubsection,
+        normalizeTags(tags)
+      );
+      const status = rawStatus === 'draft' ? 'draft' : 'published';
+
+      // Normalize sources so both title and label map cleanly to title
+      const normalizedSources = Array.isArray(sources)
+        ? sources
+            .filter((s) => s && (s.title || s.label || s.url))
+            .map((s) => ({
+              title: (s.title || s.label || s.url || '').trim(),
+              url: (s.url || '').trim(),
+              ...(s.publisher ? { publisher: String(s.publisher).trim() } : {}),
+            }))
+        : [];
 
       const result = await pool.query(
         `INSERT INTO articles
-          (title, slug, excerpt, content, category, cover_image, image_caption,
-           image_credit, sources, author_id, is_featured, tags, language)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+          (title, slug, excerpt, content, category, section, subsection, status,
+           cover_image, image_caption, image_credit, sources, author_id,
+           is_featured, tags, language, published_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17::timestamptz, NOW()))
          RETURNING *`,
         [
-          title, slug, excerpt || null, content, category,
-          cover_image || null, image_caption || null, image_credit || null,
-          JSON.stringify(sources || []), author_id, is_featured || false,
-          tags || [], language || 'en',
+          title,
+          slug,
+          excerpt || null,
+          content,
+          category,
+          section,
+          subsection,
+          status,
+          cover_image || null,
+          image_caption || null,
+          image_credit || null,
+          JSON.stringify(normalizedSources),
+          author_id,
+          !!is_featured,
+          syncedTags,
+          language || 'en',
+          published_at || null,
         ]
       );
+
+      if (broadcast_ticker && status === 'published') {
+        broadcastBreakingNews(title);
+      }
+
       res.status(201).json(result.rows[0]);
     } catch (err: unknown) {
       if ((err as { code?: string }).code === '23505') {
@@ -187,12 +486,55 @@ router.post(
 router.patch(
   '/:id',
   authenticateToken,
-  [param('id').isUUID()],
+  [
+    param('id').isUUID(),
+    body('category').optional().isIn(['NEWS', 'INTERVIEWS', 'ANALYSIS']),
+    body('section').optional({ nullable: true }).isIn(['haiti', 'world', 'general']),
+    body('subsection').optional({ nullable: true }).isString().isLength({ max: 100 }),
+    body('status').optional().isIn(['published', 'draft']),
+    body('author_id').optional().isUUID(),
+    body('is_featured').optional().isBoolean(),
+    body('tags').optional().isArray(),
+    body('sources').optional().isArray(),
+  ],
   handleValidationErrors,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const existingRes = await pool.query('SELECT * FROM articles WHERE id = $1', [req.params.id]);
+      if (existingRes.rows.length === 0) return next(createError('Article not found', 404));
+      const existing = existingRes.rows[0];
+
+      const bodyData: Record<string, unknown> = { ...req.body };
+
+      // Recompute section/subsection/tags cleanly if any of them are provided
+      if (
+        bodyData.section !== undefined ||
+        bodyData.subsection !== undefined ||
+        bodyData.tags !== undefined
+      ) {
+        const nextSection = bodyData.section !== undefined ? (bodyData.section as string | null) : existing.section;
+        const nextSubsection = bodyData.subsection !== undefined ? (bodyData.subsection as string | null) : existing.subsection;
+        const nextTags = bodyData.tags !== undefined ? normalizeTags(bodyData.tags) : (existing.tags || []);
+
+        const inferred = inferSectionAndSubsection(nextSection, nextSubsection, nextTags);
+        bodyData.section = inferred.section;
+        bodyData.subsection = inferred.subsection;
+        bodyData.tags = inferred.syncedTags;
+      }
+
+      if (bodyData.sources !== undefined && Array.isArray(bodyData.sources)) {
+        bodyData.sources = (bodyData.sources as Record<string, unknown>[])
+          .filter((s) => s && (s.title || s.label || s.url))
+          .map((s) => ({
+            title: String(s.title || s.label || s.url || '').trim(),
+            url: String(s.url || '').trim(),
+            ...(s.publisher ? { publisher: String(s.publisher).trim() } : {}),
+          }));
+      }
+
       const allowedFields = [
         'title', 'slug', 'excerpt', 'content', 'category',
+        'section', 'subsection', 'status', 'author_id',
         'cover_image', 'image_caption', 'image_credit',
         'sources', 'is_featured', 'published_at', 'tags', 'language',
       ];
@@ -202,9 +544,18 @@ router.patch(
       let idx = 1;
 
       for (const field of allowedFields) {
-        if (req.body[field] !== undefined) {
+        if (bodyData[field] !== undefined) {
           updates.push(`${field} = $${idx++}`);
-          values.push(field === 'sources' ? JSON.stringify(req.body[field]) : req.body[field]);
+          if (field === 'sources') {
+            values.push(JSON.stringify(bodyData[field]));
+          } else if (
+            ['excerpt', 'cover_image', 'image_caption', 'image_credit', 'subsection'].includes(field) &&
+            bodyData[field] === ''
+          ) {
+            values.push(null);
+          } else {
+            values.push(bodyData[field]);
+          }
         }
       }
 
@@ -218,9 +569,17 @@ router.patch(
         values
       );
 
-      if (result.rows.length === 0) return next(createError('Article not found', 404));
+      if (req.body.broadcast_ticker && (result.rows[0].status || 'published') === 'published') {
+        broadcastBreakingNews(result.rows[0].title);
+      }
+
       res.json(result.rows[0]);
-    } catch (err) { next(err); }
+    } catch (err: unknown) {
+      if ((err as { code?: string }).code === '23505') {
+        return next(createError('An article with this slug already exists', 409));
+      }
+      next(err);
+    }
   }
 );
 
@@ -235,7 +594,9 @@ router.delete(
       const result = await pool.query('DELETE FROM articles WHERE id = $1 RETURNING id', [req.params.id]);
       if (result.rows.length === 0) return next(createError('Article not found', 404));
       res.json({ message: 'Article deleted', id: result.rows[0].id });
-    } catch (err) { next(err); }
+    } catch (err) {
+      next(err);
+    }
   }
 );
 
