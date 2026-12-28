@@ -12,7 +12,7 @@ export interface Author {
 }
 
 export type ArticleCategory = 'NEWS' | 'INTERVIEWS' | 'ANALYSIS';
-export type ArticleSection = 'haiti' | 'world' | 'general';
+export type ArticleSection = 'haiti' | 'world' | 'interviews' | 'analysis' | 'history' | 'general';
 export type ArticleStatus = 'published' | 'draft';
 
 export interface Source {
@@ -51,6 +51,8 @@ export interface Event {
   city: string;
   venue: string;
   event_date: string;
+  category: string;
+  status: ArticleStatus;
   description: string | null;
   cover_image: string | null;
   external_link: string | null;
@@ -66,6 +68,8 @@ export interface Product {
   stock: number;
   images: string[];
   category: string;
+  status: ArticleStatus;
+  is_featured: boolean;
   description: string | null;
   created_at: string;
   updated_at: string;

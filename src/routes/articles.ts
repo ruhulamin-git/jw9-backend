@@ -11,6 +11,13 @@ import {
   ALL_HAITI_TAGS,
   ALL_WORLD_SUBSECTIONS,
   ALL_WORLD_TAGS,
+  ALL_ANALYSIS_SUBSECTIONS,
+  ALL_ANALYSIS_TAGS,
+  ALL_HISTORY_SUBSECTIONS,
+  ALL_HISTORY_TAGS,
+  EVENT_CATEGORIES,
+  PRODUCT_CATEGORIES,
+  VALID_SECTIONS,
   getTagsForSubsection,
   inferSectionAndSubsection,
   isValidUUID,
@@ -73,7 +80,26 @@ function mapArticleRow(row: Record<string, unknown>) {
 // GET /api/articles/stats — live section & subsection breakdown for admin
 router.get('/stats', authenticateToken, async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const [summaryRes, haitiSubRes, worldSubRes, categoryRes] = await Promise.all([
+    const [
+      summaryRes,
+      haitiSubRes,
+      worldSubRes,
+      analysisSubRes,
+      historySubRes,
+      categoryRes,
+      eventsSummaryRes,
+      eventsSubRes,
+      productsSummaryRes,
+      productsCatRes,
+      ordersSummaryRes,
+      playersSummaryRes,
+      playersPosRes,
+      pressStatsRes,
+      contactRes,
+      champClubsRes,
+      champMatchesRes,
+      awardsRes,
+    ] = await Promise.all([
       pool.query(`
         SELECT
           COUNT(*)::int AS total,
@@ -81,14 +107,28 @@ router.get('/stats', authenticateToken, async (_req: Request, res: Response, nex
           COUNT(*) FILTER (WHERE status = 'draft')::int AS draft,
           COUNT(*) FILTER (WHERE is_featured = true)::int AS featured,
           COUNT(*) FILTER (WHERE published_at >= NOW() - INTERVAL '7 days')::int AS this_week,
+
           COUNT(*) FILTER (WHERE section = 'haiti' OR (COALESCE(section, 'general') = 'general' AND tags && $1::text[]))::int AS haiti_total,
           COUNT(*) FILTER (WHERE (section = 'haiti' OR (COALESCE(section, 'general') = 'general' AND tags && $1::text[])) AND COALESCE(status, 'published') = 'published')::int AS haiti_published,
           COUNT(*) FILTER (WHERE (section = 'haiti' OR (COALESCE(section, 'general') = 'general' AND tags && $1::text[])) AND status = 'draft')::int AS haiti_draft,
+
           COUNT(*) FILTER (WHERE section = 'world' OR (COALESCE(section, 'general') = 'general' AND tags && $2::text[]))::int AS world_total,
           COUNT(*) FILTER (WHERE (section = 'world' OR (COALESCE(section, 'general') = 'general' AND tags && $2::text[])) AND COALESCE(status, 'published') = 'published')::int AS world_published,
-          COUNT(*) FILTER (WHERE (section = 'world' OR (COALESCE(section, 'general') = 'general' AND tags && $2::text[])) AND status = 'draft')::int AS world_draft
+          COUNT(*) FILTER (WHERE (section = 'world' OR (COALESCE(section, 'general') = 'general' AND tags && $2::text[])) AND status = 'draft')::int AS world_draft,
+
+          COUNT(*) FILTER (WHERE section = 'interviews' OR (COALESCE(section, 'general') = 'general' AND category = 'INTERVIEWS'))::int AS interviews_total,
+          COUNT(*) FILTER (WHERE (section = 'interviews' OR (COALESCE(section, 'general') = 'general' AND category = 'INTERVIEWS')) AND COALESCE(status, 'published') = 'published')::int AS interviews_published,
+          COUNT(*) FILTER (WHERE (section = 'interviews' OR (COALESCE(section, 'general') = 'general' AND category = 'INTERVIEWS')) AND status = 'draft')::int AS interviews_draft,
+
+          COUNT(*) FILTER (WHERE section = 'analysis' OR (COALESCE(section, 'general') = 'general' AND (category = 'ANALYSIS' OR tags && $3::text[])))::int AS analysis_total,
+          COUNT(*) FILTER (WHERE (section = 'analysis' OR (COALESCE(section, 'general') = 'general' AND (category = 'ANALYSIS' OR tags && $3::text[]))) AND COALESCE(status, 'published') = 'published')::int AS analysis_published,
+          COUNT(*) FILTER (WHERE (section = 'analysis' OR (COALESCE(section, 'general') = 'general' AND (category = 'ANALYSIS' OR tags && $3::text[]))) AND status = 'draft')::int AS analysis_draft,
+
+          COUNT(*) FILTER (WHERE section = 'history' OR (COALESCE(section, 'general') = 'general' AND tags && $4::text[]))::int AS history_total,
+          COUNT(*) FILTER (WHERE (section = 'history' OR (COALESCE(section, 'general') = 'general' AND tags && $4::text[])) AND COALESCE(status, 'published') = 'published')::int AS history_published,
+          COUNT(*) FILTER (WHERE (section = 'history' OR (COALESCE(section, 'general') = 'general' AND tags && $4::text[])) AND status = 'draft')::int AS history_draft
         FROM articles
-      `, [ALL_HAITI_TAGS, ALL_WORLD_TAGS]),
+      `, [ALL_HAITI_TAGS, ALL_WORLD_TAGS, ALL_ANALYSIS_TAGS, ALL_HISTORY_TAGS]),
       Promise.all(
         ALL_HAITI_SUBSECTIONS.map(async (sub) => {
           const tags = getTagsForSubsection(sub);
@@ -109,10 +149,96 @@ router.get('/stats', authenticateToken, async (_req: Request, res: Response, nex
           return [sub, r.rows[0].count] as const;
         })
       ),
+      Promise.all(
+        ALL_ANALYSIS_SUBSECTIONS.map(async (sub) => {
+          const tags = getTagsForSubsection(sub);
+          const r = await pool.query(
+            `SELECT COUNT(*)::int AS count FROM articles WHERE subsection = $1 OR (subsection IS NULL AND tags && $2::text[])`,
+            [sub, tags]
+          );
+          return [sub, r.rows[0].count] as const;
+        })
+      ),
+      Promise.all(
+        ALL_HISTORY_SUBSECTIONS.map(async (sub) => {
+          const tags = getTagsForSubsection(sub);
+          const r = await pool.query(
+            `SELECT COUNT(*)::int AS count FROM articles WHERE subsection = $1 OR (subsection IS NULL AND tags && $2::text[])`,
+            [sub, tags]
+          );
+          return [sub, r.rows[0].count] as const;
+        })
+      ),
       pool.query(`
         SELECT category, COUNT(*)::int AS count
         FROM articles
         GROUP BY category
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE COALESCE(status, 'published') = 'published')::int AS published,
+          COUNT(*) FILTER (WHERE status = 'draft')::int AS draft,
+          COUNT(*) FILTER (WHERE event_date >= NOW() AND COALESCE(status, 'published') = 'published')::int AS upcoming,
+          COUNT(*) FILTER (WHERE event_date < NOW())::int AS past
+        FROM events
+      `),
+      pool.query(`
+        SELECT COALESCE(category, 'general') AS category, COUNT(*)::int AS count
+        FROM events
+        GROUP BY COALESCE(category, 'general')
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE COALESCE(status, 'published') = 'published')::int AS published,
+          COUNT(*) FILTER (WHERE status = 'draft')::int AS draft,
+          COUNT(*) FILTER (WHERE stock = 0)::int AS out_of_stock,
+          COUNT(*) FILTER (WHERE stock > 0 AND stock <= 5)::int AS low_stock
+        FROM products
+      `),
+      pool.query(`
+        SELECT LOWER(category) AS category, COUNT(*)::int AS count
+        FROM products
+        GROUP BY LOWER(category)
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
+          COALESCE(SUM(total) FILTER (WHERE status != 'cancelled'), 0)::float AS revenue
+        FROM orders
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE status = 'approved')::int AS approved,
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
+          COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected,
+          COUNT(*) FILTER (WHERE is_featured = true)::int AS featured
+        FROM players
+      `),
+      pool.query(`
+        SELECT position_group, COUNT(*)::int AS count
+        FROM players
+        GROUP BY position_group
+      `),
+      pool.query(`SELECT COUNT(*)::int AS total FROM press_stats`),
+      pool.query(`SELECT COUNT(*)::int AS total FROM contact_submissions`),
+      pool.query(`SELECT COUNT(*)::int AS total FROM championship_clubs`),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE status = 'scheduled')::int AS scheduled,
+          COUNT(*) FILTER (WHERE status = 'finished')::int AS finished
+        FROM championship_matches
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE status = 'active')::int AS active,
+          COUNT(*) FILTER (WHERE status = 'closed')::int AS closed
+        FROM award_polls
       `),
     ]);
 
@@ -120,6 +246,29 @@ router.get('/stats', authenticateToken, async (_req: Request, res: Response, nex
     const categories: Record<string, number> = { NEWS: 0, INTERVIEWS: 0, ANALYSIS: 0 };
     for (const row of categoryRes.rows) {
       categories[row.category] = row.count;
+    }
+
+    const evSummary = eventsSummaryRes.rows[0];
+    const eventSubCounts: Record<string, number> = Object.fromEntries(EVENT_CATEGORIES.map((c) => [c, 0]));
+    for (const row of eventsSubRes.rows) {
+      eventSubCounts[row.category] = row.count;
+    }
+
+    const prodSummary = productsSummaryRes.rows[0];
+    const prodCatCounts: Record<string, number> = Object.fromEntries(PRODUCT_CATEGORIES.map((c) => [c, 0]));
+    for (const row of productsCatRes.rows) {
+      prodCatCounts[row.category] = row.count;
+    }
+    const ordSummary = ordersSummaryRes.rows[0];
+    const plSummary = playersSummaryRes.rows[0];
+    const playerPosCounts: Record<string, number> = {
+      forward: 0,
+      midfielder: 0,
+      defender: 0,
+      goalkeeper: 0,
+    };
+    for (const row of playersPosRes.rows) {
+      playerPosCounts[row.position_group] = row.count;
     }
 
     res.json({
@@ -140,6 +289,64 @@ router.get('/stats', authenticateToken, async (_req: Request, res: Response, nex
         draft: s.world_draft,
         subsections: Object.fromEntries(worldSubRes),
       },
+      interviews: {
+        total: s.interviews_total,
+        published: s.interviews_published,
+        draft: s.interviews_draft,
+        subsections: {},
+      },
+      analysis: {
+        total: s.analysis_total,
+        published: s.analysis_published,
+        draft: s.analysis_draft,
+        subsections: Object.fromEntries(analysisSubRes),
+      },
+      history: {
+        total: s.history_total,
+        published: s.history_published,
+        draft: s.history_draft,
+        subsections: Object.fromEntries(historySubRes),
+      },
+      events: {
+        total: evSummary.total,
+        published: evSummary.published,
+        draft: evSummary.draft,
+        upcoming: evSummary.upcoming,
+        past: evSummary.past,
+        subsections: eventSubCounts,
+      },
+      shop: {
+        total: prodSummary.total,
+        published: prodSummary.published,
+        draft: prodSummary.draft,
+        outOfStock: prodSummary.out_of_stock,
+        lowStock: prodSummary.low_stock,
+        categories: prodCatCounts,
+        ordersTotal: ordSummary.total,
+        ordersPending: ordSummary.pending,
+        revenue: ordSummary.revenue,
+      },
+      players: {
+        total: plSummary.total,
+        approved: plSummary.approved,
+        pending: plSummary.pending,
+        rejected: plSummary.rejected,
+        featured: plSummary.featured,
+        positions: playerPosCounts,
+      },
+      pressStatsTotal: pressStatsRes.rows[0].total,
+      contactTotal: contactRes.rows[0].total,
+      championship: {
+        clubs: champClubsRes.rows[0].total,
+        matches: champMatchesRes.rows[0].total,
+        scheduled: champMatchesRes.rows[0].scheduled,
+        finished: champMatchesRes.rows[0].finished,
+      },
+      awards: {
+        total: awardsRes.rows[0].total,
+        active: awardsRes.rows[0].active,
+        closed: awardsRes.rows[0].closed,
+      },
       categories,
     });
   } catch (err) {
@@ -152,7 +359,7 @@ router.get(
   '/',
   [
     query('category').optional().isIn(['NEWS', 'INTERVIEWS', 'ANALYSIS']),
-    query('section').optional().isIn(['haiti', 'world', 'general']),
+    query('section').optional().isIn(VALID_SECTIONS),
     query('subsection').optional().isString(),
     query('status').optional().isIn(['published', 'draft', 'all']),
     query('featured').optional().isBoolean(),
@@ -206,6 +413,14 @@ router.get(
       } else if (section === 'world') {
         conditions.push(`(a.section = 'world' OR (COALESCE(a.section, 'general') = 'general' AND a.tags && $${idx++}::text[]))`);
         params.push(ALL_WORLD_TAGS);
+      } else if (section === 'interviews') {
+        conditions.push(`(a.section = 'interviews' OR (COALESCE(a.section, 'general') = 'general' AND a.category = 'INTERVIEWS'))`);
+      } else if (section === 'analysis') {
+        conditions.push(`(a.section = 'analysis' OR (COALESCE(a.section, 'general') = 'general' AND (a.category = 'ANALYSIS' OR a.tags && $${idx++}::text[])))`);
+        params.push(ALL_ANALYSIS_TAGS);
+      } else if (section === 'history') {
+        conditions.push(`(a.section = 'history' OR (COALESCE(a.section, 'general') = 'general' AND a.tags && $${idx++}::text[]))`);
+        params.push(ALL_HISTORY_TAGS);
       } else if (section === 'general') {
         conditions.push(`COALESCE(a.section, 'general') = 'general'`);
       }
@@ -391,7 +606,7 @@ router.post(
     body('content').isString().notEmpty(),
     body('category').isIn(['NEWS', 'INTERVIEWS', 'ANALYSIS']),
     body('author_id').isUUID().withMessage('Please select a valid author'),
-    body('section').optional({ nullable: true }).isIn(['haiti', 'world', 'general']),
+    body('section').optional({ nullable: true }).isIn(VALID_SECTIONS),
     body('subsection').optional({ nullable: true }).isString().isLength({ max: 100 }),
     body('status').optional().isIn(['published', 'draft']),
     body('excerpt').optional({ nullable: true }).isString(),
@@ -489,7 +704,7 @@ router.patch(
   [
     param('id').isUUID(),
     body('category').optional().isIn(['NEWS', 'INTERVIEWS', 'ANALYSIS']),
-    body('section').optional({ nullable: true }).isIn(['haiti', 'world', 'general']),
+    body('section').optional({ nullable: true }).isIn(VALID_SECTIONS),
     body('subsection').optional({ nullable: true }).isString().isLength({ max: 100 }),
     body('status').optional().isIn(['published', 'draft']),
     body('author_id').optional().isUUID(),
