@@ -1,8 +1,9 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { body, validationResult } from 'express-validator';
+import { body, param, validationResult } from 'express-validator';
 import pool from '../db/pool';
 import { authenticateToken } from '../middleware/auth';
 import { getPagination, buildPaginatedResponse } from '../utils/pagination';
+import { createError } from '../middleware/errorHandler';
 
 const router = Router();
 
@@ -50,6 +51,7 @@ router.get('/', authenticateToken, async (req: Request, res: Response, next: Nex
   try {
     const { page, limit, offset } = getPagination(req);
     const category = req.query.category as string | undefined;
+    const search = (req.query.search as string | undefined)?.trim();
 
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -60,13 +62,19 @@ router.get('/', authenticateToken, async (req: Request, res: Response, next: Nex
       params.push(category);
     }
 
+    if (search) {
+      conditions.push(`(name ILIKE $${idx} OR email ILIKE $${idx} OR subject ILIKE $${idx} OR message ILIKE $${idx})`);
+      params.push(`%${search}%`);
+      idx++;
+    }
+
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
     const countResult = await pool.query(
       `SELECT COUNT(*) FROM contact_submissions ${whereClause}`,
       params
     );
-    const total = parseInt(countResult.rows[0].count);
+    const total = parseInt(countResult.rows[0].count, 10);
 
     const result = await pool.query(
       `SELECT * FROM contact_submissions ${whereClause}
@@ -79,5 +87,27 @@ router.get('/', authenticateToken, async (req: Request, res: Response, next: Nex
     next(err);
   }
 });
+
+// DELETE /api/contact/:id — remove submission (auth required)
+router.delete(
+  '/:id',
+  authenticateToken,
+  [param('id').isUUID()],
+  handleValidationErrors,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await pool.query(
+        'DELETE FROM contact_submissions WHERE id = $1 RETURNING id',
+        [req.params.id]
+      );
+      if (result.rows.length === 0) {
+        return next(createError('Message not found', 404));
+      }
+      res.json({ message: 'Message deleted', id: result.rows[0].id });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 export default router;

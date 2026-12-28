@@ -15,6 +15,11 @@ import pressStatsRouter from './routes/pressStats';
 import authRouter from './routes/auth';
 import contactRouter from './routes/contact';
 import ordersRouter from './routes/orders';
+import playersRouter from './routes/players';
+import championshipRouter from './routes/championship';
+import awardsRouter from './routes/awards';
+import fansRouter from './routes/fans';
+import footballDataRouter from './routes/footballData';
 import { errorHandler, notFound } from './middleware/errorHandler';
 import { authenticateToken } from './middleware/auth';
 import { initTickerIO, getTickerItems, broadcastBreakingNews, deleteTickerItem } from './utils/ticker';
@@ -81,6 +86,11 @@ app.use('/api/products', productsRouter);
 app.use('/api/press-stats', pressStatsRouter);
 app.use('/api/contact', contactRouter);
 app.use('/api/orders', ordersRouter);
+app.use('/api/players', playersRouter);
+app.use('/api/championship', championshipRouter);
+app.use('/api/awards', awardsRouter);
+app.use('/api/fans', fansRouter);
+app.use('/api/football-data', footballDataRouter);
 
 // Live Breaking News Ticker API
 app.get('/api/ticker', async (req, res, next) => {

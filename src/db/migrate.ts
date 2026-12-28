@@ -173,6 +173,171 @@ const migration = `
   CREATE INDEX IF NOT EXISTS idx_articles_section ON articles(section);
   CREATE INDEX IF NOT EXISTS idx_articles_subsection ON articles(subsection);
   CREATE INDEX IF NOT EXISTS idx_articles_status ON articles(status);
+
+  -- Add category and status to events (safe if already exists)
+  ALTER TABLE events ADD COLUMN IF NOT EXISTS category VARCHAR(50) DEFAULT 'general';
+  ALTER TABLE events ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'published';
+  CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
+  CREATE INDEX IF NOT EXISTS idx_events_status ON events(status);
+
+  -- Add status and is_featured to products (safe if already exists)
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'published';
+  ALTER TABLE products ADD COLUMN IF NOT EXISTS is_featured BOOLEAN DEFAULT false;
+  CREATE INDEX IF NOT EXISTS idx_products_category ON products(category);
+  CREATE INDEX IF NOT EXISTS idx_products_status ON products(status);
+
+  -- Players Directory & Sports Bio table
+  CREATE TABLE IF NOT EXISTS players (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    full_name VARCHAR(255) NOT NULL,
+    slug VARCHAR(255) UNIQUE NOT NULL,
+    email VARCHAR(255) NOT NULL,
+    phone VARCHAR(60),
+    date_of_birth DATE,
+    nationality VARCHAR(100) DEFAULT 'Haiti',
+    city VARCHAR(150),
+    country VARCHAR(150),
+    address TEXT,
+    photo_url TEXT,
+    cover_image TEXT,
+    position VARCHAR(100) NOT NULL,
+    position_group VARCHAR(50) NOT NULL DEFAULT 'midfielder',
+    secondary_position VARCHAR(100),
+    current_club VARCHAR(255) NOT NULL,
+    league_level VARCHAR(150),
+    jersey_number INT,
+    preferred_foot VARCHAR(20) DEFAULT 'right',
+    height_cm INT,
+    weight_kg INT,
+    bio TEXT,
+    stats JSONB DEFAULT '{}',
+    career_path JSONB DEFAULT '[]',
+    highlight_videos JSONB DEFAULT '[]',
+    social_links JSONB DEFAULT '{}',
+    show_contact_public BOOLEAN DEFAULT false,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    is_featured BOOLEAN DEFAULT false,
+    admin_notes TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS idx_players_slug ON players(slug);
+  CREATE INDEX IF NOT EXISTS idx_players_status ON players(status);
+  CREATE INDEX IF NOT EXISTS idx_players_position_group ON players(position_group);
+  CREATE INDEX IF NOT EXISTS idx_players_is_featured ON players(is_featured);
+
+  -- National Championship Clubs (Championnat National D1)
+  CREATE TABLE IF NOT EXISTS championship_clubs (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    name VARCHAR(255) NOT NULL,
+    short_name VARCHAR(50),
+    slug VARCHAR(255) UNIQUE NOT NULL,
+    group_name VARCHAR(50) NOT NULL DEFAULT 'Group A',
+    city VARCHAR(150),
+    stadium VARCHAR(255),
+    founded_year INT,
+    logo_url TEXT,
+    primary_color VARCHAR(20) DEFAULT '#00209F',
+    secondary_color VARCHAR(20) DEFAULT '#D21034',
+    played INT NOT NULL DEFAULT 0,
+    won INT NOT NULL DEFAULT 0,
+    drawn INT NOT NULL DEFAULT 0,
+    lost INT NOT NULL DEFAULT 0,
+    goals_for INT NOT NULL DEFAULT 0,
+    goals_against INT NOT NULL DEFAULT 0,
+    points INT NOT NULL DEFAULT 0,
+    display_order INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS idx_championship_clubs_group ON championship_clubs(group_name);
+
+  -- National Championship Matches (Schedule & Results)
+  CREATE TABLE IF NOT EXISTS championship_matches (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    season VARCHAR(50) NOT NULL DEFAULT '2025-2026',
+    group_name VARCHAR(50) NOT NULL DEFAULT 'Group A',
+    matchday VARCHAR(50),
+    home_club_id UUID NOT NULL REFERENCES championship_clubs(id) ON DELETE CASCADE,
+    away_club_id UUID NOT NULL REFERENCES championship_clubs(id) ON DELETE CASCADE,
+    match_date TIMESTAMP WITH TIME ZONE NOT NULL,
+    venue VARCHAR(255),
+    status VARCHAR(20) NOT NULL DEFAULT 'scheduled',
+    home_score INT,
+    away_score INT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS idx_championship_matches_date ON championship_matches(match_date);
+  CREATE INDEX IF NOT EXISTS idx_championship_matches_status ON championship_matches(status);
+
+  -- Monthly Player Awards Polls (Haitian & International)
+  CREATE TABLE IF NOT EXISTS award_polls (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    title VARCHAR(255) NOT NULL,
+    slug VARCHAR(255) UNIQUE NOT NULL,
+    month_label VARCHAR(100) NOT NULL,
+    scope VARCHAR(30) NOT NULL DEFAULT 'haiti',
+    description TEXT,
+    status VARCHAR(20) NOT NULL DEFAULT 'active',
+    ends_at TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS idx_award_polls_scope ON award_polls(scope);
+  CREATE INDEX IF NOT EXISTS idx_award_polls_status ON award_polls(status);
+
+  -- Award Nominees
+  CREATE TABLE IF NOT EXISTS award_nominees (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    poll_id UUID NOT NULL REFERENCES award_polls(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,
+    club VARCHAR(255),
+    position VARCHAR(100),
+    photo_url TEXT,
+    votes_count INT NOT NULL DEFAULT 0,
+    display_order INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS idx_award_nominees_poll ON award_nominees(poll_id);
+
+  -- Award Votes (1 vote per registered fan / email per poll)
+  CREATE TABLE IF NOT EXISTS award_votes (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    poll_id UUID NOT NULL REFERENCES award_polls(id) ON DELETE CASCADE,
+    nominee_id UUID NOT NULL REFERENCES award_nominees(id) ON DELETE CASCADE,
+    voter_key VARCHAR(128) NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(poll_id, voter_key)
+  );
+
+  -- Registered Fan Users (for verified Player Awards voting)
+  CREATE TABLE IF NOT EXISTS fan_users (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    name VARCHAR(255) NOT NULL,
+    email VARCHAR(255) UNIQUE NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    country VARCHAR(100),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS idx_fan_users_email ON fan_users(LOWER(email));
+
+  -- Upgrade award_votes with fan account linkage (safe if already exists)
+  ALTER TABLE award_votes ADD COLUMN IF NOT EXISTS fan_user_id UUID REFERENCES fan_users(id) ON DELETE SET NULL;
+  ALTER TABLE award_votes ADD COLUMN IF NOT EXISTS voter_name VARCHAR(255);
+  ALTER TABLE award_votes ADD COLUMN IF NOT EXISTS voter_email VARCHAR(255);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_award_votes_poll_email
+    ON award_votes(poll_id, LOWER(voter_email)) WHERE voter_email IS NOT NULL;
+
+  -- Global Football Data API Cache (saves API-Football quota)
+  CREATE TABLE IF NOT EXISTS football_api_cache (
+    cache_key VARCHAR(255) PRIMARY KEY,
+    payload JSONB NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS idx_football_api_cache_expires ON football_api_cache(expires_at);
 `;
 
 async function migrate() {

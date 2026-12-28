@@ -92,25 +92,43 @@ router.post(
 router.get('/', authenticateToken, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { page, limit, offset } = getPagination(req);
-    const status = req.query.status as string | undefined;
+    const status = (req.query.status as string | undefined)?.trim();
+    const search = (req.query.search as string | undefined)?.trim();
+    const sort = (req.query.sort as string | undefined) || 'newest';
 
     const conditions: string[] = [];
     const params: unknown[] = [];
     let idx = 1;
 
-    if (status) {
+    if (status && status !== 'all') {
       conditions.push(`status = $${idx++}`);
       params.push(status);
     }
 
+    if (search) {
+      conditions.push(
+        `(order_number ILIKE $${idx} OR customer_name ILIKE $${idx} OR customer_email ILIKE $${idx})`
+      );
+      params.push(`%${search}%`);
+      idx++;
+    }
+
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
+    const orderByMap: Record<string, string> = {
+      newest: 'created_at DESC',
+      oldest: 'created_at ASC',
+      total_desc: 'total DESC',
+      total_asc: 'total ASC',
+    };
+    const orderBy = orderByMap[sort] || 'created_at DESC';
+
     const countResult = await pool.query(`SELECT COUNT(*) FROM orders ${whereClause}`, params);
-    const total = parseInt(countResult.rows[0].count);
+    const total = parseInt(countResult.rows[0].count, 10);
 
     const result = await pool.query(
       `SELECT * FROM orders ${whereClause}
-       ORDER BY created_at DESC LIMIT $${idx++} OFFSET $${idx}`,
+       ORDER BY ${orderBy} LIMIT $${idx++} OFFSET $${idx}`,
       [...params, limit, offset]
     );
 
