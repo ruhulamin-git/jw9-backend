@@ -5,24 +5,26 @@ import { createError } from '../middleware/errorHandler';
 
 const router = Router();
 
-const API_BASE = (process.env.API_FOOTBALL_BASE_URL || 'https://v3.football.api-sports.io').replace(/\/+$/, '');
+const FOOTBALL_DATA_BASE = 'https://api.football-data.org/v4';
+const THESPORTSDB_BASE = () =>
+  `https://www.thesportsdb.com/api/v1/json/${(process.env.THESPORTSDB_API_KEY || '123').trim()}`;
 
-function getApiKey(): string {
-  return (process.env.API_FOOTBALL_KEY || '').trim();
+function getFootballDataKey(): string {
+  return (process.env.FOOTBALL_DATA_API_KEY || '').trim();
 }
 
 // ── PostgreSQL Smart Cache Helpers ───────────────────────────────────────────
-async function getCached<T>(key: string): Promise<T | null> {
+async function getCached<T>(key: string, allowStale = false): Promise<T | null> {
   try {
-    const res = await pool.query(
-      'SELECT payload FROM football_api_cache WHERE cache_key = $1 AND expires_at > NOW()',
-      [key]
-    );
+    const q = allowStale
+      ? 'SELECT payload FROM football_api_cache WHERE cache_key = $1'
+      : 'SELECT payload FROM football_api_cache WHERE cache_key = $1 AND expires_at > NOW()';
+    const res = await pool.query(q, [key]);
     if (res.rows.length > 0) {
       return res.rows[0].payload as T;
     }
   } catch {
-    // Table may not exist before migration; fail gracefully
+    // Non-fatal
   }
   return null;
 }
@@ -37,62 +39,11 @@ async function setCached(key: string, payload: unknown, ttlSeconds: number): Pro
       [key, JSON.stringify(payload), String(ttlSeconds)]
     );
   } catch {
-    // Non-fatal cache write error
+    // Non-fatal
   }
 }
 
-interface ApiFootballEnvelope<T> {
-  errors?: Record<string, string> | string[];
-  results?: number;
-  response?: T;
-}
-
-async function fetchApiFootball<T>(endpoint: string, ttlSeconds: number): Promise<T> {
-  const cacheKey = `af:${endpoint}`;
-  const cached = await getCached<T>(cacheKey);
-  if (cached !== null) return cached;
-
-  const key = getApiKey();
-  if (!key) {
-    throw createError('API_FOOTBALL_KEY is not configured', 503);
-  }
-
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (API_BASE.includes('rapidapi.com')) {
-    headers['x-rapidapi-key'] = key;
-    headers['x-rapidapi-host'] = new URL(API_BASE).host;
-  } else {
-    headers['x-apisports-key'] = key;
-  }
-
-  const res = await fetch(`${API_BASE}${endpoint}`, { headers });
-  if (!res.ok) {
-    throw createError(`Football API responded with HTTP ${res.status}`, 502);
-  }
-
-  const json = (await res.json()) as ApiFootballEnvelope<T>;
-  const hasErrors =
-    (Array.isArray(json.errors) && json.errors.length > 0) ||
-    (json.errors && !Array.isArray(json.errors) && Object.keys(json.errors).length > 0);
-  if (hasErrors) {
-    const msg = Array.isArray(json.errors)
-      ? json.errors.join(', ')
-      : Object.values(json.errors as Record<string, string>).join(', ');
-    if (/too many requests|rate limit/i.test(msg)) {
-      throw createError('Rate limit reached (10 req/min). Please wait a few seconds and try again.', 429);
-    }
-    if (/request limit for the day|daily limit/i.test(msg)) {
-      throw createError('Daily free API-Football quota (100/day) reached. Cached leagues remain available.', 429);
-    }
-    throw createError(`Football API error: ${msg}`, 502);
-  }
-
-  const data = (json.response ?? []) as T;
-  await setCached(cacheKey, data, ttlSeconds);
-  return data;
-}
-
-// ── Normalized Types ─────────────────────────────────────────────────────────
+// ── Normalized Types (exact same contract for all frontend components) ───────
 export interface NormalizedCountry {
   name: string;
   code: string | null;
@@ -160,112 +111,492 @@ export interface NormalizedFixture {
   away_score: number | null;
 }
 
-// ── Curated Fallback Preview Dataset (used until API_FOOTBALL_KEY is added) ──
-const DEMO_COUNTRIES: NormalizedCountry[] = [
+// ── Master Competition Registry (Maps IDs across football-data.org + TheSportsDB) ──
+interface LeagueRegistryEntry {
+  id: number;
+  name: string;
+  type: 'League' | 'Cup';
+  country: string;
+  flag: string | null;
+  fdCode?: string; // football-data.org free-forever competition code
+  tsdbId?: string; // TheSportsDB league ID
+  tsdbName?: string; // TheSportsDB exact league name for team lookup
+  seasons: number[];
+}
+
+const LEAGUE_REGISTRY: LeagueRegistryEntry[] = [
+  { id: 379, name: 'Ligue Haïtienne (National D1)', type: 'League', country: 'Haiti', flag: 'https://flagcdn.com/w80/ht.png', seasons: [2026, 2025, 2024] },
+  { id: 39, name: 'Premier League', type: 'League', country: 'England', flag: 'https://flagcdn.com/w80/gb-eng.png', fdCode: 'PL', tsdbId: '4328', tsdbName: 'English Premier League', seasons: [2026, 2025, 2024] },
+  { id: 40, name: 'EFL Championship', type: 'League', country: 'England', flag: 'https://flagcdn.com/w80/gb-eng.png', fdCode: 'ELC', tsdbId: '4329', tsdbName: 'English League Championship', seasons: [2026, 2025, 2024] },
+  { id: 140, name: 'La Liga', type: 'League', country: 'Spain', flag: 'https://flagcdn.com/w80/es.png', fdCode: 'PD', tsdbId: '4335', tsdbName: 'Spanish La Liga', seasons: [2026, 2025, 2024] },
+  { id: 61, name: 'Ligue 1', type: 'League', country: 'France', flag: 'https://flagcdn.com/w80/fr.png', fdCode: 'FL1', tsdbId: '4334', tsdbName: 'French Ligue 1', seasons: [2026, 2025, 2024] },
+  { id: 78, name: 'Bundesliga', type: 'League', country: 'Germany', flag: 'https://flagcdn.com/w80/de.png', fdCode: 'BL1', tsdbId: '4331', tsdbName: 'German Bundesliga', seasons: [2026, 2025, 2024] },
+  { id: 135, name: 'Serie A', type: 'League', country: 'Italy', flag: 'https://flagcdn.com/w80/it.png', fdCode: 'SA', tsdbId: '4332', tsdbName: 'Italian Serie A', seasons: [2026, 2025, 2024] },
+  { id: 88, name: 'Eredivisie', type: 'League', country: 'Netherlands', flag: 'https://flagcdn.com/w80/nl.png', fdCode: 'DED', tsdbId: '4337', tsdbName: 'Dutch Eredivisie', seasons: [2026, 2025, 2024] },
+  { id: 94, name: 'Primeira Liga', type: 'League', country: 'Portugal', flag: 'https://flagcdn.com/w80/pt.png', fdCode: 'PPL', tsdbId: '4344', tsdbName: 'Portuguese Primeira Liga', seasons: [2026, 2025, 2024] },
+  { id: 2, name: 'UEFA Champions League', type: 'Cup', country: 'Europe', flag: null, fdCode: 'CL', tsdbId: '4480', tsdbName: 'UEFA Champions League', seasons: [2026, 2025, 2024] },
+  { id: 253, name: 'Major League Soccer', type: 'League', country: 'USA', flag: 'https://flagcdn.com/w80/us.png', tsdbId: '4346', tsdbName: 'American Major League Soccer', seasons: [2026, 2025, 2024] },
+  { id: 262, name: 'Liga MX', type: 'League', country: 'Mexico', flag: 'https://flagcdn.com/w80/mx.png', tsdbId: '4350', tsdbName: 'Mexican Primera League', seasons: [2026, 2025, 2024] },
+  { id: 71, name: 'Brasileirão Série A', type: 'League', country: 'Brazil', flag: 'https://flagcdn.com/w80/br.png', fdCode: 'BSA', tsdbId: '4351', tsdbName: 'Brazilian Serie A', seasons: [2026, 2025, 2024] },
+  { id: 128, name: 'Liga Profesional Argentina', type: 'League', country: 'Argentina', flag: 'https://flagcdn.com/w80/ar.png', tsdbId: '4406', tsdbName: 'Argentinian Primera Division', seasons: [2026, 2025, 2024] },
+  { id: 203, name: 'Süper Lig', type: 'League', country: 'Turkey', flag: 'https://flagcdn.com/w80/tr.png', tsdbId: '4339', tsdbName: 'Turkish Super Lig', seasons: [2026, 2025, 2024] },
+  { id: 307, name: 'Saudi Pro League', type: 'League', country: 'Saudi Arabia', flag: 'https://flagcdn.com/w80/sa.png', tsdbId: '4668', tsdbName: 'Saudi-Arabian Pro League', seasons: [2026, 2025, 2024] },
+  { id: 1, name: 'FIFA World Cup', type: 'Cup', country: 'World', flag: null, fdCode: 'WC', tsdbId: '4429', tsdbName: 'FIFA World Cup', seasons: [2026, 2022] },
+  { id: 4, name: 'UEFA Euro', type: 'Cup', country: 'Europe', flag: null, fdCode: 'EC', tsdbId: '4502', tsdbName: 'UEFA European Championships', seasons: [2024] },
+  { id: 9, name: 'Copa América', type: 'Cup', country: 'World', flag: null, tsdbId: '4499', tsdbName: 'Copa America', seasons: [2024] },
+  { id: 6, name: 'Africa Cup of Nations', type: 'Cup', country: 'World', flag: null, tsdbId: '4497', tsdbName: 'Africa Cup of Nations', seasons: [2025, 2023] },
+  { id: 22, name: 'CONCACAF Gold Cup', type: 'Cup', country: 'World', flag: null, tsdbId: '4503', tsdbName: 'CONCACAF Gold Cup', seasons: [2025, 2023] },
+  { id: 536, name: 'CONCACAF Nations League', type: 'Cup', country: 'World', flag: null, tsdbId: '4889', tsdbName: 'CONCACAF Nations League', seasons: [2026, 2025, 2024] },
+  { id: 16, name: 'CONCACAF Champions Cup', type: 'Cup', country: 'World', flag: null, tsdbId: '4506', tsdbName: 'CONCACAF Champions League', seasons: [2025, 2024] },
+  { id: 31, name: 'WC Qualifiers CONCACAF', type: 'Cup', country: 'World', flag: null, tsdbId: '4429', tsdbName: 'FIFA World Cup', seasons: [2025, 2024, 2022] },
+  { id: 537, name: 'CONCACAF U-20', type: 'Cup', country: 'World', flag: null, tsdbId: '4503', tsdbName: 'CONCACAF Gold Cup', seasons: [2024, 2023] },
+];
+
+const FEATURED_COUNTRIES: NormalizedCountry[] = [
   { name: 'Haiti', code: 'HT', flag: 'https://flagcdn.com/w80/ht.png' },
   { name: 'England', code: 'GB-ENG', flag: 'https://flagcdn.com/w80/gb-eng.png' },
   { name: 'Spain', code: 'ES', flag: 'https://flagcdn.com/w80/es.png' },
   { name: 'France', code: 'FR', flag: 'https://flagcdn.com/w80/fr.png' },
-  { name: 'USA', code: 'US', flag: 'https://flagcdn.com/w80/us.png' },
   { name: 'Germany', code: 'DE', flag: 'https://flagcdn.com/w80/de.png' },
   { name: 'Italy', code: 'IT', flag: 'https://flagcdn.com/w80/it.png' },
+  { name: 'Netherlands', code: 'NL', flag: 'https://flagcdn.com/w80/nl.png' },
+  { name: 'Portugal', code: 'PT', flag: 'https://flagcdn.com/w80/pt.png' },
+  { name: 'USA', code: 'US', flag: 'https://flagcdn.com/w80/us.png' },
+  { name: 'Mexico', code: 'MX', flag: 'https://flagcdn.com/w80/mx.png' },
   { name: 'Brazil', code: 'BR', flag: 'https://flagcdn.com/w80/br.png' },
   { name: 'Argentina', code: 'AR', flag: 'https://flagcdn.com/w80/ar.png' },
-  { name: 'Mexico', code: 'MX', flag: 'https://flagcdn.com/w80/mx.png' },
+  { name: 'Turkey', code: 'TR', flag: 'https://flagcdn.com/w80/tr.png' },
+  { name: 'Saudi Arabia', code: 'SA', flag: 'https://flagcdn.com/w80/sa.png' },
+  { name: 'Europe', code: 'EU', flag: null },
+  { name: 'World', code: 'INT', flag: null },
 ];
 
-const DEMO_LEAGUES: NormalizedLeague[] = [
-  { id: 9901, name: 'Championnat National D1', type: 'League', country: 'Haiti', logo: null, flag: 'https://flagcdn.com/w80/ht.png', current_season: 2025, seasons: [2025, 2024] },
-  { id: 39, name: 'Premier League', type: 'League', country: 'England', logo: null, flag: 'https://flagcdn.com/w80/gb-eng.png', current_season: 2025, seasons: [2025, 2024, 2023] },
-  { id: 140, name: 'La Liga', type: 'League', country: 'Spain', logo: null, flag: 'https://flagcdn.com/w80/es.png', current_season: 2025, seasons: [2025, 2024, 2023] },
-  { id: 61, name: 'Ligue 1', type: 'League', country: 'France', logo: null, flag: 'https://flagcdn.com/w80/fr.png', current_season: 2025, seasons: [2025, 2024, 2023] },
-  { id: 253, name: 'Major League Soccer', type: 'League', country: 'USA', logo: null, flag: 'https://flagcdn.com/w80/us.png', current_season: 2025, seasons: [2025, 2024] },
-  { id: 78, name: 'Bundesliga', type: 'League', country: 'Germany', logo: null, flag: 'https://flagcdn.com/w80/de.png', current_season: 2025, seasons: [2025, 2024] },
-  { id: 135, name: 'Serie A', type: 'League', country: 'Italy', logo: null, flag: 'https://flagcdn.com/w80/it.png', current_season: 2025, seasons: [2025, 2024] },
-  { id: 71, name: 'Brasileirão Série A', type: 'League', country: 'Brazil', logo: null, flag: 'https://flagcdn.com/w80/br.png', current_season: 2025, seasons: [2025, 2024] },
-  { id: 128, name: 'Liga Profesional Argentina', type: 'League', country: 'Argentina', logo: null, flag: 'https://flagcdn.com/w80/ar.png', current_season: 2025, seasons: [2025, 2024] },
-  { id: 262, name: 'Liga MX', type: 'League', country: 'Mexico', logo: null, flag: 'https://flagcdn.com/w80/mx.png', current_season: 2025, seasons: [2025, 2024] },
-];
+// ── Provider 1: football-data.org v4 (FREE FOREVER — 10 req/min, NO daily cap!) ──
+// Automatic throttling via X-Requests-Available-Minute & X-RequestCounter-Reset response headers
+let fdoPausedUntil = 0;
 
-interface DemoClubSeed {
-  id: number;
-  name: string;
-  code: string;
-  city: string;
-  stadium: string;
-  capacity: number;
-  founded: number;
-  color: string;
-  p: number;
-  w: number;
-  d: number;
-  l: number;
-  gf: number;
-  ga: number;
-  form: string;
+async function fetchFootballDataOrg<T>(endpoint: string, ttlSeconds: number): Promise<T | null> {
+  const key = getFootballDataKey();
+  if (!key) return null;
+
+  const cacheKey = `fdo:${endpoint}`;
+  const cached = await getCached<T>(cacheKey);
+  if (cached !== null) return cached;
+
+  // Respect automatic rate-limit cooldown window from previous response headers
+  if (Date.now() < fdoPausedUntil) {
+    return await getCached<T>(cacheKey, true);
+  }
+
+  try {
+    const res = await fetch(`${FOOTBALL_DATA_BASE}${endpoint}`, {
+      headers: { 'X-Auth-Token': key, Accept: 'application/json' },
+    });
+
+    const availHeader = res.headers.get('x-requests-available-minute');
+    const resetHeader = res.headers.get('x-requestcounter-reset');
+    const avail = availHeader !== null ? parseInt(availHeader, 10) : null;
+    const resetSec = resetHeader !== null ? parseInt(resetHeader, 10) : 60;
+
+    if (res.status === 429 || (avail !== null && avail <= 1)) {
+      const waitSec = Number.isFinite(resetSec) && resetSec > 0 ? Math.min(resetSec, 65) : 60;
+      fdoPausedUntil = Date.now() + waitSec * 1000;
+    }
+
+    if (!res.ok) {
+      return await getCached<T>(cacheKey, true);
+    }
+    const json = (await res.json()) as T;
+    await setCached(cacheKey, json, ttlSeconds);
+    return json;
+  } catch {
+    return await getCached<T>(cacheKey, true);
+  }
 }
 
-const DEMO_LEAGUE_CLUBS: Record<number, DemoClubSeed[]> = {
-  39: [
-    { id: 40, name: 'Liverpool', code: 'LIV', city: 'Liverpool', stadium: 'Anfield', capacity: 61276, founded: 1892, color: '#C8102E', p: 28, w: 20, d: 6, l: 2, gf: 64, ga: 24, form: 'WWDWW' },
-    { id: 42, name: 'Arsenal', code: 'ARS', city: 'London', stadium: 'Emirates Stadium', capacity: 60704, founded: 1886, color: '#EF0107', p: 28, w: 18, d: 7, l: 3, gf: 56, ga: 23, form: 'WDWWW' },
-    { id: 50, name: 'Manchester City', code: 'MCI', city: 'Manchester', stadium: 'Etihad Stadium', capacity: 53400, founded: 1880, color: '#6CABDD', p: 28, w: 17, d: 5, l: 6, gf: 58, ga: 31, form: 'WLWWD' },
-    { id: 49, name: 'Chelsea', code: 'CHE', city: 'London', stadium: 'Stamford Bridge', capacity: 40341, founded: 1905, color: '#034694', p: 28, w: 15, d: 7, l: 6, gf: 51, ga: 33, form: 'WDLWW' },
-    { id: 39, name: 'Wolverhampton Wanderers', code: 'WOL', city: 'Wolverhampton', stadium: 'Molineux Stadium', capacity: 31750, founded: 1877, color: '#FDB913', p: 28, w: 11, d: 7, l: 10, gf: 39, ga: 40, form: 'WLDWW' },
-    { id: 66, name: 'Aston Villa', code: 'AVL', city: 'Birmingham', stadium: 'Villa Park', capacity: 42657, founded: 1874, color: '#670E36', p: 28, w: 13, d: 6, l: 9, gf: 43, ga: 37, form: 'LWWDD' },
-  ],
-  140: [
-    { id: 541, name: 'Real Madrid', code: 'RMA', city: 'Madrid', stadium: 'Santiago Bernabéu', capacity: 81044, founded: 1902, color: '#00529F', p: 27, w: 20, d: 5, l: 2, gf: 61, ga: 21, form: 'WWWDW' },
-    { id: 529, name: 'FC Barcelona', code: 'BAR', city: 'Barcelona', stadium: 'Estadi Olímpic', capacity: 55926, founded: 1899, color: '#A50044', p: 27, w: 19, d: 4, l: 4, gf: 68, ga: 27, form: 'WWWWL' },
-    { id: 530, name: 'Atlético Madrid', code: 'ATM', city: 'Madrid', stadium: 'Metropolitano', capacity: 70460, founded: 1903, color: '#CB3524', p: 27, w: 17, d: 7, l: 3, gf: 47, ga: 20, form: 'WDWWD' },
-    { id: 531, name: 'Athletic Club', code: 'ATH', city: 'Bilbao', stadium: 'San Mamés', capacity: 53289, founded: 1898, color: '#EE2523', p: 27, w: 14, d: 8, l: 5, gf: 44, ga: 25, form: 'DWWLD' },
-  ],
-  61: [
-    { id: 85, name: 'Paris Saint-Germain', code: 'PSG', city: 'Paris', stadium: 'Parc des Princes', capacity: 47929, founded: 1970, color: '#004170', p: 26, w: 20, d: 5, l: 1, gf: 67, ga: 22, form: 'WWWWW' },
-    { id: 81, name: 'Olympique de Marseille', code: 'OM', city: 'Marseille', stadium: 'Stade Vélodrome', capacity: 67394, founded: 1899, color: '#2FAEE0', p: 26, w: 15, d: 5, l: 6, gf: 52, ga: 31, form: 'WLWWD' },
-    { id: 91, name: 'AS Monaco', code: 'ASM', city: 'Monaco', stadium: 'Stade Louis-II', capacity: 18523, founded: 1924, color: '#E51B22', p: 26, w: 14, d: 6, l: 6, gf: 49, ga: 30, form: 'DWWLW' },
-    { id: 80, name: 'Olympique Lyonnais', code: 'OL', city: 'Lyon', stadium: 'Groupama Stadium', capacity: 59186, founded: 1950, color: '#113F8C', p: 26, w: 13, d: 6, l: 7, gf: 45, ga: 33, form: 'WWDLW' },
-    { id: 79, name: 'LOSC Lille', code: 'LIL', city: 'Lille', stadium: 'Stade Pierre-Mauroy', capacity: 50186, founded: 1944, color: '#E01E13', p: 26, w: 12, d: 8, l: 6, gf: 40, ga: 27, form: 'DWWDL' },
-  ],
-  253: [
-    { id: 9568, name: 'Inter Miami CF', code: 'MIA', city: 'Fort Lauderdale', stadium: 'Chase Stadium', capacity: 21550, founded: 2018, color: '#F7B5CD', p: 18, w: 12, d: 4, l: 2, gf: 41, ga: 22, form: 'WWWDW' },
-    { id: 1613, name: 'Columbus Crew', code: 'CLB', city: 'Columbus', stadium: 'Lower.com Field', capacity: 20371, founded: 1994, color: '#FEDD00', p: 18, w: 11, d: 4, l: 3, gf: 36, ga: 19, form: 'WDWWL' },
-    { id: 1616, name: 'LAFC', code: 'LAF', city: 'Los Angeles', stadium: 'BMO Stadium', capacity: 22000, founded: 2014, color: '#C39E6D', p: 18, w: 10, d: 4, l: 4, gf: 34, ga: 21, form: 'LWWWD' },
-    { id: 1605, name: 'Philadelphia Union', code: 'PHI', city: 'Chester', stadium: 'Subaru Park', capacity: 18500, founded: 2008, color: '#071B2C', p: 18, w: 9, d: 5, l: 4, gf: 31, ga: 20, form: 'WDDWW' },
-  ],
-  78: [
-    { id: 157, name: 'Bayern Munich', code: 'FCB', city: 'Munich', stadium: 'Allianz Arena', capacity: 75024, founded: 1900, color: '#DC052D', p: 25, w: 19, d: 4, l: 2, gf: 70, ga: 22, form: 'WWWDW' },
-    { id: 168, name: 'Bayer Leverkusen', code: 'B04', city: 'Leverkusen', stadium: 'BayArena', capacity: 30210, founded: 1904, color: '#E32221', p: 25, w: 16, d: 7, l: 2, gf: 56, ga: 26, form: 'WDWWW' },
-    { id: 165, name: 'Borussia Dortmund', code: 'BVB', city: 'Dortmund', stadium: 'Signal Iduna Park', capacity: 81365, founded: 1909, color: '#FDE100', p: 25, w: 13, d: 5, l: 7, gf: 48, ga: 34, form: 'WWLWD' },
-  ],
-  135: [
-    { id: 505, name: 'Inter Milan', code: 'INT', city: 'Milan', stadium: 'San Siro', capacity: 75817, founded: 1908, color: '#010E80', p: 28, w: 19, d: 6, l: 3, gf: 62, ga: 24, form: 'WWDWW' },
-    { id: 492, name: 'Napoli', code: 'NAP', city: 'Naples', stadium: 'Stadio Diego Armando Maradona', capacity: 54726, founded: 1926, color: '#12A0D7', p: 28, w: 18, d: 6, l: 4, gf: 48, ga: 23, form: 'WDWWD' },
-    { id: 496, name: 'Juventus', code: 'JUV', city: 'Turin', stadium: 'Allianz Stadium', capacity: 41507, founded: 1897, color: '#111111', p: 28, w: 14, d: 10, l: 4, gf: 43, ga: 22, form: 'WWDLD' },
-  ],
-  71: [
-    { id: 127, name: 'Flamengo', code: 'FLA', city: 'Rio de Janeiro', stadium: 'Maracanã', capacity: 78838, founded: 1895, color: '#C52613', p: 22, w: 14, d: 4, l: 4, gf: 39, ga: 18, form: 'WWWDL' },
-    { id: 121, name: 'Palmeiras', code: 'PAL', city: 'São Paulo', stadium: 'Allianz Parque', capacity: 43713, founded: 1914, color: '#006437', p: 22, w: 13, d: 5, l: 4, gf: 36, ga: 17, form: 'WDWWW' },
-    { id: 120, name: 'Botafogo', code: 'BOT', city: 'Rio de Janeiro', stadium: 'Nilton Santos', capacity: 46931, founded: 1904, color: '#111111', p: 22, w: 12, d: 6, l: 4, gf: 35, ga: 20, form: 'DWWLW' },
-  ],
-  128: [
-    { id: 435, name: 'River Plate', code: 'RIV', city: 'Buenos Aires', stadium: 'Estadio Monumental', capacity: 84567, founded: 1901, color: '#E31837', p: 18, w: 11, d: 5, l: 2, gf: 31, ga: 14, form: 'WWDDW' },
-    { id: 451, name: 'Boca Juniors', code: 'BOC', city: 'Buenos Aires', stadium: 'La Bombonera', capacity: 54000, founded: 1905, color: '#0033A0', p: 18, w: 10, d: 5, l: 3, gf: 27, ga: 15, form: 'WLWWD' },
-    { id: 436, name: 'Racing Club', code: 'RAC', city: 'Avellaneda', stadium: 'El Cilindro', capacity: 55389, founded: 1903, color: '#6CB4EE', p: 18, w: 10, d: 4, l: 4, gf: 29, ga: 17, form: 'WWLWD' },
-  ],
-  262: [
-    { id: 2287, name: 'Club América', code: 'AME', city: 'Mexico City', stadium: 'Estadio Azteca', capacity: 87523, founded: 1916, color: '#FDE047', p: 15, w: 10, d: 3, l: 2, gf: 30, ga: 14, form: 'WWWDW' },
-    { id: 2295, name: 'Cruz Azul', code: 'CAZ', city: 'Mexico City', stadium: 'Estadio Ciudad de los Deportes', capacity: 36681, founded: 1927, color: '#0055A4', p: 15, w: 9, d: 4, l: 2, gf: 28, ga: 13, form: 'WDWWW' },
-    { id: 2282, name: 'Monterrey', code: 'MTY', city: 'Monterrey', stadium: 'Estadio BBVA', capacity: 53500, founded: 1945, color: '#0A2240', p: 15, w: 8, d: 4, l: 3, gf: 25, ga: 16, form: 'LWWDD' },
-  ],
-};
+async function fetchLeagueFromFootballDataOrg(entry: LeagueRegistryEntry, requestedSeason: number) {
+  if (!entry.fdCode || !getFootballDataKey()) return null;
 
-async function buildLocalHaitiLeaguePayload() {
+  interface FDStandingsRes {
+    competition?: { name?: string; emblem?: string; area?: { name?: string; flag?: string } };
+    season?: { startDate?: string };
+    standings?: Array<{
+      type?: string;
+      group?: string | null;
+      table?: Array<{
+        position: number;
+        team: { id: number; name: string; shortName?: string; tla?: string; crest?: string };
+        playedGames: number;
+        won: number;
+        draw: number;
+        lost: number;
+        points: number;
+        goalsFor: number;
+        goalsAgainst: number;
+        goalDifference: number;
+        form?: string | null;
+      }>;
+    }>;
+  }
+
+  interface FDTeamsRes {
+    teams?: Array<{
+      id: number;
+      name: string;
+      tla?: string;
+      crest?: string;
+      founded?: number;
+      venue?: string;
+      address?: string;
+      area?: { name?: string };
+    }>;
+  }
+
+  interface FDMatchesRes {
+    matches?: Array<{
+      id: number;
+      utcDate: string;
+      status: string;
+      matchday?: number;
+      stage?: string;
+      homeTeam: { id: number; name: string; crest?: string };
+      awayTeam: { id: number; name: string; crest?: string };
+      score?: { fullTime?: { home: number | null; away: number | null } };
+    }>;
+  }
+
+  // Omit ?season= for current/latest season so football-data.org always returns the active live season
+  const useExplicitSeason = requestedSeason && requestedSeason >= 2022 && requestedSeason <= 2025;
+  const seasonQuery = useExplicitSeason ? `?season=${requestedSeason}` : '';
+  const [stRes, teamsRes, matchesRes] = await Promise.all([
+    fetchFootballDataOrg<FDStandingsRes>(`/competitions/${entry.fdCode}/standings${seasonQuery}`, 4 * 3600),
+    fetchFootballDataOrg<FDTeamsRes>(`/competitions/${entry.fdCode}/teams${seasonQuery}`, 24 * 3600),
+    fetchFootballDataOrg<FDMatchesRes>(`/competitions/${entry.fdCode}/matches${seasonQuery}`, 3 * 3600),
+  ]);
+
+  if (!stRes && !teamsRes && !matchesRes) return null;
+
+  const actualSeason = stRes?.season?.startDate
+    ? parseInt(stRes.season.startDate.slice(0, 4), 10) || requestedSeason
+    : requestedSeason;
+
+  const clubs: NormalizedClub[] = (teamsRes?.teams || []).map((t) => ({
+    id: t.id,
+    name: t.name,
+    code: t.tla || t.name.slice(0, 3).toUpperCase(),
+    country: t.area?.name || entry.country,
+    founded: t.founded ?? null,
+    logo: t.crest ?? null,
+    venue_name: t.venue ?? null,
+    venue_city: null,
+    venue_capacity: null,
+  }));
+
+  const standings: NormalizedStandingRow[] = [];
+  const totalTables = (stRes?.standings || []).filter((s) => !s.type || s.type === 'TOTAL');
+  for (const tbl of totalTables) {
+    const grp = tbl.group ? tbl.group.replace(/_/g, ' ') : stRes?.competition?.name || entry.name;
+    for (const row of tbl.table || []) {
+      standings.push({
+        rank: row.position,
+        group: grp,
+        team_id: row.team.id,
+        team_name: row.team.name,
+        team_logo: row.team.crest ?? null,
+        played: row.playedGames,
+        won: row.won,
+        drawn: row.draw,
+        lost: row.lost,
+        goals_for: row.goalsFor,
+        goals_against: row.goalsAgainst,
+        goal_diff: row.goalDifference,
+        points: row.points,
+        form: row.form ?? null,
+        description: row.position <= 4 ? 'Qualification' : null,
+      });
+    }
+  }
+
+  const schedule: NormalizedFixture[] = [];
+  const results: NormalizedFixture[] = [];
+  for (const m of matchesRes?.matches || []) {
+    const isFinished = m.status === 'FINISHED';
+    const isLive = m.status === 'IN_PLAY' || m.status === 'PAUSED';
+    const normalized: NormalizedFixture = {
+      id: m.id,
+      date: m.utcDate,
+      status_short: isFinished ? 'FT' : isLive ? 'LIVE' : m.status === 'POSTPONED' ? 'PST' : 'NS',
+      status_long: m.status,
+      round: m.matchday ? `Matchday ${m.matchday}` : m.stage?.replace(/_/g, ' ') || null,
+      venue: null,
+      home_id: m.homeTeam.id,
+      home_name: m.homeTeam.name,
+      home_logo: m.homeTeam.crest ?? null,
+      away_id: m.awayTeam.id,
+      away_name: m.awayTeam.name,
+      away_logo: m.awayTeam.crest ?? null,
+      home_score: m.score?.fullTime?.home ?? null,
+      away_score: m.score?.fullTime?.away ?? null,
+    };
+    if (isFinished) results.push(normalized);
+    else schedule.push(normalized);
+  }
+
+  schedule.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+  results.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+  return {
+    source: 'live' as const,
+    provider: 'football-data.org',
+    plan_note: null as string | null,
+    league: {
+      id: entry.id,
+      name: stRes?.competition?.name || entry.name,
+      type: entry.type,
+      country: stRes?.competition?.area?.name || entry.country,
+      logo: stRes?.competition?.emblem ?? null,
+      flag: stRes?.competition?.area?.flag || entry.flag,
+      current_season: actualSeason,
+      seasons: Array.from(new Set([actualSeason, ...entry.seasons])).sort((a, b) => b - a),
+    },
+    season: actualSeason,
+    clubs,
+    standings,
+    schedule: schedule.slice(0, 60),
+    results: results.slice(0, 60),
+  };
+}
+
+// ── Provider 2: TheSportsDB v1 (100% FREE, NO SUSPENSION, key "123" built-in) ──
+async function fetchTheSportsDB<T>(endpoint: string, ttlSeconds: number): Promise<T | null> {
+  const cacheKey = `tsdb:${endpoint}`;
+  const cached = await getCached<T>(cacheKey);
+  if (cached !== null) return cached;
+
+  try {
+    const res = await fetch(`${THESPORTSDB_BASE()}${endpoint}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return await getCached<T>(cacheKey, true);
+    const text = await res.text();
+    if (!text.trim().startsWith('{') && !text.trim().startsWith('[')) {
+      return await getCached<T>(cacheKey, true);
+    }
+    const json = JSON.parse(text) as T;
+    await setCached(cacheKey, json, ttlSeconds);
+    return json;
+  } catch {
+    return await getCached<T>(cacheKey, true);
+  }
+}
+
+interface TSDBTeam {
+  idTeam: string;
+  strTeam: string;
+  strTeamShort?: string | null;
+  strCountry?: string | null;
+  intFormedYear?: string | null;
+  strBadge?: string | null;
+  strStadium?: string | null;
+  strLocation?: string | null;
+  intStadiumCapacity?: string | null;
+  strColour1?: string | null;
+  strColour2?: string | null;
+}
+
+interface TSDBTableRow {
+  intRank: string;
+  idTeam: string;
+  strTeam: string;
+  strBadge?: string | null;
+  strForm?: string | null;
+  strDescription?: string | null;
+  intPlayed: string;
+  intWin: string;
+  intDraw: string;
+  intLoss: string;
+  intGoalsFor: string;
+  intGoalsAgainst: string;
+  intGoalDifference: string;
+  intPoints: string;
+}
+
+interface TSDBEvent {
+  idEvent: string;
+  strEvent?: string;
+  strLeague?: string;
+  intRound?: string | null;
+  dateEvent?: string | null;
+  strTime?: string | null;
+  strTimestamp?: string | null;
+  strVenue?: string | null;
+  strStatus?: string | null;
+  idHomeTeam?: string | null;
+  strHomeTeam?: string | null;
+  strHomeTeamBadge?: string | null;
+  idAwayTeam?: string | null;
+  strAwayTeam?: string | null;
+  strAwayTeamBadge?: string | null;
+  intHomeScore?: string | null;
+  intAwayScore?: string | null;
+}
+
+function mapTSDBEvent(ev: TSDBEvent): NormalizedFixture {
+  const iso =
+    ev.strTimestamp ||
+    (ev.dateEvent ? `${ev.dateEvent}T${ev.strTime || '12:00:00'}Z` : new Date().toISOString());
+  const hs = ev.intHomeScore !== null && ev.intHomeScore !== undefined && ev.intHomeScore !== ''
+    ? parseInt(ev.intHomeScore, 10)
+    : null;
+  const as = ev.intAwayScore !== null && ev.intAwayScore !== undefined && ev.intAwayScore !== ''
+    ? parseInt(ev.intAwayScore, 10)
+    : null;
+  const isFinished = hs !== null && as !== null;
+  return {
+    id: ev.idEvent,
+    date: iso,
+    status_short: isFinished ? 'FT' : 'NS',
+    status_long: ev.strStatus || (isFinished ? 'Match Finished' : 'Scheduled'),
+    round: [ev.strLeague, ev.intRound ? `Round ${ev.intRound}` : null].filter(Boolean).join(' · ') || null,
+    venue: ev.strVenue || null,
+    home_id: ev.idHomeTeam || ev.strHomeTeam || 'home',
+    home_name: ev.strHomeTeam || 'Home',
+    home_logo: ev.strHomeTeamBadge || null,
+    away_id: ev.idAwayTeam || ev.strAwayTeam || 'away',
+    away_name: ev.strAwayTeam || 'Away',
+    away_logo: ev.strAwayTeamBadge || null,
+    home_score: Number.isNaN(hs as number) ? null : hs,
+    away_score: Number.isNaN(as as number) ? null : as,
+  };
+}
+
+async function fetchLeagueFromTheSportsDB(
+  leagueId: number,
+  entry: LeagueRegistryEntry | undefined,
+  requestedSeason: number
+) {
+  const tsdbLeagueId = entry?.tsdbId || String(leagueId);
+  const seasonStr = `${requestedSeason}-${requestedSeason + 1}`;
+  const altSeasonStr = `${requestedSeason - 1}-${requestedSeason}`;
+
+  const [leagueInfoRes, teamsRes, tableRes, nextRes, pastRes] = await Promise.all([
+    fetchTheSportsDB<{ leagues?: Array<{ idLeague: string; strLeague: string; strCountry: string; strBadge?: string }> }>(
+      `/lookupleague.php?id=${encodeURIComponent(tsdbLeagueId)}`,
+      24 * 3600
+    ),
+    entry?.tsdbName
+      ? fetchTheSportsDB<{ teams?: TSDBTeam[] }>(
+          `/search_all_teams.php?l=${encodeURIComponent(entry.tsdbName)}`,
+          24 * 3600
+        )
+      : Promise.resolve(null),
+    fetchTheSportsDB<{ table?: TSDBTableRow[] }>(
+      `/lookuptable.php?l=${encodeURIComponent(tsdbLeagueId)}&s=${encodeURIComponent(seasonStr)}`,
+      6 * 3600
+    ),
+    fetchTheSportsDB<{ events?: TSDBEvent[] }>(
+      `/eventsnextleague.php?id=${encodeURIComponent(tsdbLeagueId)}`,
+      3 * 3600
+    ),
+    fetchTheSportsDB<{ events?: TSDBEvent[] }>(
+      `/eventspastleague.php?id=${encodeURIComponent(tsdbLeagueId)}`,
+      3 * 3600
+    ),
+  ]);
+
+  let tableRows = tableRes?.table || [];
+  let effectiveSeason = requestedSeason;
+  if (tableRows.length === 0) {
+    const altTable = await fetchTheSportsDB<{ table?: TSDBTableRow[] }>(
+      `/lookuptable.php?l=${encodeURIComponent(tsdbLeagueId)}&s=${encodeURIComponent(altSeasonStr)}`,
+      6 * 3600
+    );
+    if (altTable?.table?.length) {
+      tableRows = altTable.table;
+      effectiveSeason = requestedSeason - 1;
+    }
+  }
+
+  const lgMeta = leagueInfoRes?.leagues?.[0];
+  let rawTeams = teamsRes?.teams || [];
+  if (rawTeams.length === 0 && lgMeta?.strLeague) {
+    const fallbackTeams = await fetchTheSportsDB<{ teams?: TSDBTeam[] }>(
+      `/search_all_teams.php?l=${encodeURIComponent(lgMeta.strLeague)}`,
+      24 * 3600
+    );
+    rawTeams = fallbackTeams?.teams || [];
+  }
+
+  const clubs: NormalizedClub[] = rawTeams.map((t) => ({
+    id: t.idTeam,
+    name: t.strTeam,
+    code: t.strTeamShort || t.strTeam.slice(0, 3).toUpperCase(),
+    country: t.strCountry || entry?.country || lgMeta?.strCountry || '',
+    founded: t.intFormedYear ? parseInt(t.intFormedYear, 10) || null : null,
+    logo: t.strBadge || null,
+    primary_color: t.strColour1 || null,
+    secondary_color: t.strColour2 || null,
+    venue_name: t.strStadium || null,
+    venue_city: t.strLocation || null,
+    venue_capacity: t.intStadiumCapacity ? parseInt(t.intStadiumCapacity, 10) || null : null,
+  }));
+
+  const leagueName = lgMeta?.strLeague || entry?.name || `League #${leagueId}`;
+  const standings: NormalizedStandingRow[] = tableRows.map((r) => ({
+    rank: parseInt(r.intRank, 10) || 1,
+    group: leagueName,
+    team_id: r.idTeam,
+    team_name: r.strTeam,
+    team_logo: r.strBadge || null,
+    played: parseInt(r.intPlayed, 10) || 0,
+    won: parseInt(r.intWin, 10) || 0,
+    drawn: parseInt(r.intDraw, 10) || 0,
+    lost: parseInt(r.intLoss, 10) || 0,
+    goals_for: parseInt(r.intGoalsFor, 10) || 0,
+    goals_against: parseInt(r.intGoalsAgainst, 10) || 0,
+    goal_diff: parseInt(r.intGoalDifference, 10) || 0,
+    points: parseInt(r.intPoints, 10) || 0,
+    form: r.strForm || null,
+    description: r.strDescription || null,
+  }));
+
+  const schedule = (nextRes?.events || []).map(mapTSDBEvent);
+  const results = (pastRes?.events || []).map(mapTSDBEvent);
+
+  const note =
+    !getFootballDataKey() && entry?.fdCode
+      ? 'Powered by TheSportsDB Free Feed. Add a free FOOTBALL_DATA_API_KEY (football-data.org) for full 20-club tables & all live fixtures.'
+      : null;
+
+  return {
+    source: 'live' as const,
+    provider: 'TheSportsDB',
+    plan_note: note,
+    league: {
+      id: leagueId,
+      name: leagueName,
+      type: entry?.type || 'League',
+      country: lgMeta?.strCountry || entry?.country || '',
+      logo: lgMeta?.strBadge || null,
+      flag: entry?.flag || null,
+      current_season: effectiveSeason,
+      seasons: entry?.seasons || [2025, 2024, 2023],
+    },
+    season: effectiveSeason,
+    clubs,
+    standings,
+    schedule,
+    results,
+  };
+}
+
+// ── Provider 3: Local PostgreSQL Haiti D1 Championship + TheSportsDB Enrichment ──
+async function buildHaitiChampionshipPayload(requestedSeason = 2025) {
   const [clubsRes, matchesRes] = await Promise.all([
     pool.query(`
       SELECT *, (goals_for - goals_against) AS goal_difference
       FROM championship_clubs
-      ORDER BY group_name ASC, points DESC, (goals_for - goals_against) DESC, goals_for DESC, name ASC
+      ORDER BY group_name ASC, points DESC, (goals_for - goals_against) DESC, goals_for DESC, display_order ASC, name ASC
     `),
     pool.query(`
       SELECT m.*, hc.name AS home_name, hc.logo_url AS home_logo, ac.name AS away_name, ac.logo_url AS away_logo
@@ -276,7 +607,7 @@ async function buildLocalHaitiLeaguePayload() {
     `),
   ]);
 
-  const clubs: NormalizedClub[] = clubsRes.rows.map((c) => ({
+  let clubs: NormalizedClub[] = clubsRes.rows.map((c) => ({
     id: c.id,
     name: c.name,
     code: c.short_name || c.name.slice(0, 3).toUpperCase(),
@@ -289,6 +620,29 @@ async function buildLocalHaitiLeaguePayload() {
     venue_city: c.city ?? null,
     venue_capacity: null,
   }));
+
+  // If local championship_clubs is somehow empty, pull Haiti soccer clubs live from TheSportsDB!
+  if (clubs.length === 0) {
+    const tsdbHaiti = await fetchTheSportsDB<{ teams?: TSDBTeam[] }>(
+      '/search_all_teams.php?s=Soccer&c=Haiti',
+      24 * 3600
+    );
+    clubs = (tsdbHaiti?.teams || [])
+      .filter((t) => t.strTeam.toLowerCase() !== 'haiti')
+      .map((t) => ({
+        id: t.idTeam,
+        name: t.strTeam,
+        code: t.strTeamShort || t.strTeam.slice(0, 3).toUpperCase(),
+        country: 'Haiti',
+        founded: t.intFormedYear ? parseInt(t.intFormedYear, 10) || null : null,
+        logo: t.strBadge || null,
+        primary_color: t.strColour1 || '#00209F',
+        secondary_color: t.strColour2 || '#D21034',
+        venue_name: t.strStadium || null,
+        venue_city: t.strLocation || 'Haiti',
+        venue_capacity: t.intStadiumCapacity ? parseInt(t.intStadiumCapacity, 10) || null : null,
+      }));
+  }
 
   const groupCounters: Record<string, number> = {};
   const standings: NormalizedStandingRow[] = clubsRes.rows.map((c) => {
@@ -338,97 +692,20 @@ async function buildLocalHaitiLeaguePayload() {
   }
 
   return {
-    source: 'local_db' as const,
-    league: DEMO_LEAGUES[0],
-    season: 2025,
-    clubs,
-    standings,
-    schedule,
-    results,
-  };
-}
-
-function buildDemoLeaguePayload(leagueId: number, season: number) {
-  const league = DEMO_LEAGUES.find((l) => l.id === leagueId) || DEMO_LEAGUES[1];
-  const seeds = DEMO_LEAGUE_CLUBS[league.id] || DEMO_LEAGUE_CLUBS[39];
-
-  const clubs: NormalizedClub[] = seeds.map((s) => ({
-    id: s.id,
-    name: s.name,
-    code: s.code,
-    country: league.country,
-    founded: s.founded,
-    logo: null,
-    primary_color: s.color,
-    secondary_color: '#FFFFFF',
-    venue_name: s.stadium,
-    venue_city: s.city,
-    venue_capacity: s.capacity,
-  }));
-
-  const standings: NormalizedStandingRow[] = seeds.map((s, idx) => ({
-    rank: idx + 1,
-    group: league.name,
-    team_id: s.id,
-    team_name: s.name,
-    team_logo: null,
-    team_color: s.color,
-    played: s.p,
-    won: s.w,
-    drawn: s.d,
-    lost: s.l,
-    goals_for: s.gf,
-    goals_against: s.ga,
-    goal_diff: s.gf - s.ga,
-    points: s.w * 3 + s.d,
-    form: s.form,
-    description: idx < 4 ? 'Continental Qualification' : null,
-  }));
-
-  const now = Date.now();
-  const schedule: NormalizedFixture[] = [];
-  const results: NormalizedFixture[] = [];
-  for (let i = 0; i < Math.min(3, seeds.length - 1); i++) {
-    const home = seeds[i];
-    const away = seeds[(i + 1) % seeds.length];
-    schedule.push({
-      id: league.id * 1000 + i + 1,
-      date: new Date(now + (i + 2) * 86400000).toISOString(),
-      status_short: 'NS',
-      status_long: 'Not Started',
-      round: 'Regular Season',
-      venue: home.stadium,
-      home_id: home.id,
-      home_name: home.name,
-      home_logo: null,
-      away_id: away.id,
-      away_name: away.name,
-      away_logo: null,
-      home_score: null,
-      away_score: null,
-    });
-    results.push({
-      id: league.id * 1000 + 100 + i + 1,
-      date: new Date(now - (i + 3) * 86400000).toISOString(),
-      status_short: 'FT',
-      status_long: 'Match Finished',
-      round: 'Regular Season',
-      venue: away.stadium,
-      home_id: away.id,
-      home_name: away.name,
-      home_logo: null,
-      away_id: home.id,
-      away_name: home.name,
-      away_logo: null,
-      home_score: 1 + (i % 2),
-      away_score: 2 - (i % 2),
-    });
-  }
-
-  return {
-    source: 'demo' as const,
-    league,
-    season,
+    source: 'live' as const,
+    provider: 'JW9 Haiti D1 + TheSportsDB',
+    plan_note: null as string | null,
+    league: {
+      id: 379,
+      name: 'Ligue Haïtienne — Championnat National D1',
+      type: 'League',
+      country: 'Haiti',
+      logo: null,
+      flag: 'https://flagcdn.com/w80/ht.png',
+      current_season: requestedSeason || 2025,
+      seasons: [2026, 2025, 2024],
+    },
+    season: requestedSeason || 2025,
     clubs,
     standings,
     schedule,
@@ -438,7 +715,7 @@ function buildDemoLeaguePayload(leagueId: number, season: number) {
 
 // ── GET /api/football-data/status ────────────────────────────────────────────
 router.get('/status', async (_req: Request, res: Response) => {
-  const configured = Boolean(getApiKey());
+  const hasFDO = Boolean(getFootballDataKey());
   let cacheEntries = 0;
   try {
     const r = await pool.query('SELECT COUNT(*) FROM football_api_cache WHERE expires_at > NOW()');
@@ -447,9 +724,13 @@ router.get('/status', async (_req: Request, res: Response) => {
     // ignore
   }
   res.json({
-    configured,
-    mode: configured ? 'live' : 'demo',
-    provider: 'API-Football (v3.football.api-sports.io)',
+    configured: true,
+    mode: 'live',
+    provider: hasFDO
+      ? 'Hybrid Live (football-data.org + TheSportsDB + JW9 Haiti D1)'
+      : 'Hybrid Live (TheSportsDB + JW9 Haiti D1)',
+    football_data_org_configured: hasFDO,
+    thesportsdb_active: true,
     cache_entries: cacheEntries,
   });
 });
@@ -457,19 +738,28 @@ router.get('/status', async (_req: Request, res: Response) => {
 // ── GET /api/football-data/countries ─────────────────────────────────────────
 router.get('/countries', async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    if (!getApiKey()) {
-      res.json({ mode: 'demo', countries: DEMO_COUNTRIES });
-      return;
+    const tsdbCountries = await fetchTheSportsDB<{ countries?: Array<{ name_en: string; flag_url_32?: string }> }>(
+      '/all_countries.php',
+      7 * 24 * 3600
+    );
+
+    const byName = new Map<string, NormalizedCountry>();
+    for (const c of FEATURED_COUNTRIES) {
+      byName.set(c.name.toLowerCase(), c);
+    }
+    for (const c of tsdbCountries?.countries || []) {
+      if (!c.name_en) continue;
+      const key = c.name_en.toLowerCase();
+      if (!byName.has(key)) {
+        byName.set(key, {
+          name: c.name_en,
+          code: c.name_en.slice(0, 2).toUpperCase(),
+          flag: c.flag_url_32 || null,
+        });
+      }
     }
 
-    const raw = await fetchApiFootball<Array<{ name: string; code: string | null; flag: string | null }>>(
-      '/countries',
-      7 * 24 * 3600 // 7 days cache
-    );
-    const countries: NormalizedCountry[] = raw
-      .filter((c) => c.name)
-      .sort((a, b) => a.name.localeCompare(b.name));
-
+    const countries = Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
     res.json({ mode: 'live', countries });
   } catch (err) {
     next(err);
@@ -481,47 +771,45 @@ router.get('/leagues', async (req: Request, res: Response, next: NextFunction) =
   try {
     const country = String(req.query.country || 'Haiti').trim();
 
-    if (!getApiKey()) {
-      const filtered = country
-        ? DEMO_LEAGUES.filter((l) => l.country.toLowerCase() === country.toLowerCase())
-        : DEMO_LEAGUES;
-      res.json({
-        mode: 'demo',
+    // 1. Check our primary registry first (clean top leagues & exact IDs)
+    const registryMatches: NormalizedLeague[] = LEAGUE_REGISTRY
+      .filter((l) => l.country.toLowerCase() === country.toLowerCase())
+      .map((l) => ({
+        id: l.id,
+        name: l.name,
+        type: l.type,
+        country: l.country,
+        logo: null,
+        flag: l.flag,
+        current_season: l.seasons[0] || 2025,
+        seasons: l.seasons,
+      }));
+
+    // 2. Also query TheSportsDB for ANY country in the world!
+    const tsdbCountry = country === 'USA' ? 'United States' : country;
+    const tsdbRes = await fetchTheSportsDB<{
+      countries?: Array<{ idLeague: string; strLeague: string; strBadge?: string | null }>;
+    }>(`/search_all_leagues.php?c=${encodeURIComponent(tsdbCountry)}&s=Soccer`, 24 * 3600);
+
+    const seenNames = new Set(registryMatches.map((l) => l.name.toLowerCase()));
+    for (const item of tsdbRes?.countries || []) {
+      const idNum = parseInt(item.idLeague, 10);
+      if (!Number.isFinite(idNum) || !item.strLeague) continue;
+      if (seenNames.has(item.strLeague.toLowerCase())) continue;
+      seenNames.add(item.strLeague.toLowerCase());
+      registryMatches.push({
+        id: idNum,
+        name: item.strLeague,
+        type: 'League',
         country,
-        leagues: filtered.length > 0 ? filtered : DEMO_LEAGUES,
+        logo: item.strBadge || null,
+        flag: null,
+        current_season: 2025,
+        seasons: [2026, 2025, 2024],
       });
-      return;
     }
 
-    interface RawLeagueItem {
-      league: { id: number; name: string; type: string; logo: string | null };
-      country: { name: string; flag: string | null };
-      seasons: Array<{ year: number; current: boolean }>;
-    }
-
-    const raw = await fetchApiFootball<RawLeagueItem[]>(
-      `/leagues?country=${encodeURIComponent(country)}`,
-      24 * 3600 // 24h cache
-    );
-
-    const leagues: NormalizedLeague[] = raw
-      .map((item) => {
-        const seasons = (item.seasons || []).map((s) => s.year).sort((a, b) => b - a);
-        const currentObj = (item.seasons || []).find((s) => s.current);
-        return {
-          id: item.league.id,
-          name: item.league.name,
-          type: item.league.type || 'League',
-          country: item.country?.name || country,
-          logo: item.league.logo || null,
-          flag: item.country?.flag || null,
-          current_season: currentObj?.year || seasons[0] || new Date().getFullYear(),
-          seasons: seasons.slice(0, 6),
-        };
-      })
-      .sort((a, b) => (a.type === 'League' ? -1 : 1) - (b.type === 'League' ? -1 : 1) || a.id - b.id);
-
-    res.json({ mode: 'live', country, leagues });
+    res.json({ mode: 'live', country, leagues: registryMatches });
   } catch (err) {
     next(err);
   }
@@ -535,202 +823,118 @@ router.get('/league/:leagueId', async (req: Request, res: Response, next: NextFu
       return next(createError('Invalid league ID', 400));
     }
 
-    const requestedSeason = parseInt(String(req.query.season || new Date().getFullYear()), 10) || 2025;
+    const requestedSeason = req.query.season ? parseInt(String(req.query.season), 10) : new Date().getFullYear();
 
-    if (!getApiKey()) {
-      if (leagueId === 9901) {
-        const payload = await buildLocalHaitiLeaguePayload();
-        res.json(payload);
-        return;
-      }
-      res.json(buildDemoLeaguePayload(leagueId, requestedSeason));
+    // Haiti Championnat National D1 (379 or 9901) -> Always backed by our 14-club Haiti D1 DB + TheSportsDB
+    if (leagueId === 379 || leagueId === 9901) {
+      const payload = await buildHaitiChampionshipPayload(requestedSeason);
+      res.json(payload);
       return;
     }
 
-    // Live API-Football mode with automatic Free-Plan season fallback (2022-2024)
-    let seasonToUse = requestedSeason;
-    let planNote: string | null = null;
+    const entry = LEAGUE_REGISTRY.find(
+      (l) => l.id === leagueId || (l.tsdbId && parseInt(l.tsdbId, 10) === leagueId)
+    );
 
-    interface RawTeamEntry {
-      team: { id: number; name: string; code: string | null; country: string; founded: number | null; logo: string | null };
-      venue?: { name: string | null; city: string | null; capacity: number | null };
-    }
-    interface RawStandingEntry {
-      rank: number;
-      group?: string;
-      team: { id: number; name: string; logo: string | null };
-      points: number;
-      goalsDiff: number;
-      form?: string | null;
-      description?: string | null;
-      all: { played: number; win: number; draw: number; lose: number; goals: { for: number; against: number } };
-    }
-    interface RawStandingsWrapper {
-      league: {
-        id: number;
-        name: string;
-        country: string;
-        logo: string | null;
-        flag: string | null;
-        season: number;
-        standings: RawStandingEntry[][];
-      };
-    }
-    interface RawFixtureEntry {
-      fixture: { id: number; date: string; venue?: { name: string | null }; status: { short: string; long: string } };
-      league: { round?: string | null };
-      teams: {
-        home: { id: number; name: string; logo: string | null };
-        away: { id: number; name: string; logo: string | null };
-      };
-      goals: { home: number | null; away: number | null };
-    }
-
-    let rawTeams: RawTeamEntry[] = [];
-    try {
-      rawTeams = await fetchApiFootball<RawTeamEntry[]>(
-        `/teams?league=${leagueId}&season=${seasonToUse}`,
-        24 * 3600
-      );
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : '';
-      const rangeMatch = msg.match(/from\s+(\d{4})\s+to\s+(\d{4})/i);
-      if (rangeMatch || /Free plans do not have access to this season/i.test(msg)) {
-        const maxFreeSeason = rangeMatch ? parseInt(rangeMatch[2], 10) : 2024;
-        const minFreeSeason = rangeMatch ? parseInt(rangeMatch[1], 10) : 2022;
-        seasonToUse = Math.min(Math.max(maxFreeSeason, minFreeSeason), maxFreeSeason);
-        planNote = `API-Football Free Plan covers seasons ${minFreeSeason}–${maxFreeSeason} (showing ${seasonToUse}/${String(seasonToUse + 1).slice(-2)}). Upgrade API-Football plan for ${requestedSeason}/${String(requestedSeason + 1).slice(-2)} live fixtures.`;
-        rawTeams = await fetchApiFootball<RawTeamEntry[]>(
-          `/teams?league=${leagueId}&season=${seasonToUse}`,
-          24 * 3600
-        );
-      } else {
-        throw err;
+    // 1. Try football-data.org first (FULL live 20-club standings, clubs, fixtures & results — never suspends!)
+    if (entry?.fdCode && getFootballDataKey()) {
+      const fdoPayload = await fetchLeagueFromFootballDataOrg(entry, requestedSeason);
+      if (fdoPayload && (fdoPayload.clubs.length > 0 || fdoPayload.standings.length > 0 || fdoPayload.results.length > 0)) {
+        res.json(fdoPayload);
+        return;
       }
     }
 
-    // If still empty for the current/latest season, try recent accessible seasons (2024, 2023, 2022)
-    // This makes biennial/quadrennial cups (Gold Cup 2023, World Cup 2022, Euro/Copa 2024) load automatically!
-    if (rawTeams.length === 0) {
-      const candidates = [2024, 2023, 2022].filter((y) => y !== seasonToUse);
-      for (const candidateYear of candidates) {
-        const altTeams = await fetchApiFootball<RawTeamEntry[]>(
-          `/teams?league=${leagueId}&season=${candidateYear}`,
-          24 * 3600
-        ).catch(() => [] as RawTeamEntry[]);
-        if (altTeams.length > 0) {
-          seasonToUse = candidateYear;
-          rawTeams = altTeams;
-          break;
-        }
+    // 2. Live TheSportsDB (100% free, works for all countries & leagues with zero suspension!)
+    const tsdbPayload = await fetchLeagueFromTheSportsDB(leagueId, entry, requestedSeason);
+
+    // 3. If a cached API-Football payload exists in PostgreSQL with richer data for this league, merge gently
+    if (tsdbPayload.standings.length <= 5 && entry) {
+      const cachedStandings = await getCached<Array<{ league?: { standings?: Array<Array<{
+        rank: number;
+        group?: string;
+        team: { id: number; name: string; logo: string | null };
+        points: number;
+        goalsDiff: number;
+        all: { played: number; win: number; draw: number; lose: number; goals: { for: number; against: number } };
+      }>> } }>>(`af:/standings?league=${entry.id}&season=2024`, true);
+
+      const rows = cachedStandings?.[0]?.league?.standings?.flat() || [];
+      if (rows.length > tsdbPayload.standings.length) {
+        tsdbPayload.standings = rows.map((r) => ({
+          rank: r.rank,
+          group: r.group || tsdbPayload.league.name,
+          team_id: r.team.id,
+          team_name: r.team.name,
+          team_logo: r.team.logo,
+          played: r.all.played,
+          won: r.all.win,
+          drawn: r.all.draw,
+          lost: r.all.lose,
+          goals_for: r.all.goals.for,
+          goals_against: r.all.goals.against,
+          goal_diff: r.goalsDiff,
+          points: r.points,
+        }));
       }
     }
 
-    const [rawStandingsRes, rawFixtures] = await Promise.all([
-      fetchApiFootball<RawStandingsWrapper[]>(
-        `/standings?league=${leagueId}&season=${seasonToUse}`,
-        6 * 3600
-      ).catch(() => [] as RawStandingsWrapper[]),
-      fetchApiFootball<RawFixtureEntry[]>(
-        `/fixtures?league=${leagueId}&season=${seasonToUse}`,
-        3 * 3600
-      ).catch(() => [] as RawFixtureEntry[]),
-    ]);
-
-    const clubs: NormalizedClub[] = rawTeams.map((t) => ({
-      id: t.team.id,
-      name: t.team.name,
-      code: t.team.code || t.team.name.slice(0, 3).toUpperCase(),
-      country: t.team.country || '',
-      founded: t.team.founded ?? null,
-      logo: t.team.logo ?? null,
-      venue_name: t.venue?.name ?? null,
-      venue_city: t.venue?.city ?? null,
-      venue_capacity: t.venue?.capacity ?? null,
-    }));
-
-    const standingsWrapper = rawStandingsRes[0]?.league;
-    const standings: NormalizedStandingRow[] = [];
-    if (standingsWrapper?.standings) {
-      for (const groupArr of standingsWrapper.standings) {
-        for (const row of groupArr) {
-          standings.push({
-            rank: row.rank,
-            group: row.group || standingsWrapper.name || 'Standings',
-            team_id: row.team.id,
-            team_name: row.team.name,
-            team_logo: row.team.logo ?? null,
-            played: row.all?.played ?? 0,
-            won: row.all?.win ?? 0,
-            drawn: row.all?.draw ?? 0,
-            lost: row.all?.lose ?? 0,
-            goals_for: row.all?.goals?.for ?? 0,
-            goals_against: row.all?.goals?.against ?? 0,
-            goal_diff: row.goalsDiff ?? 0,
-            points: row.points ?? 0,
-            form: row.form ?? null,
-            description: row.description ?? null,
-          });
-        }
-      }
-    }
-
-    const finishedCodes = new Set(['FT', 'AET', 'PEN']);
-    const schedule: NormalizedFixture[] = [];
-    const results: NormalizedFixture[] = [];
-
-    for (const f of rawFixtures) {
-      const normalized: NormalizedFixture = {
-        id: f.fixture.id,
-        date: f.fixture.date,
-        status_short: f.fixture.status?.short || 'NS',
-        status_long: f.fixture.status?.long || 'Scheduled',
-        round: f.league?.round ?? null,
-        venue: f.fixture.venue?.name ?? null,
-        home_id: f.teams.home.id,
-        home_name: f.teams.home.name,
-        home_logo: f.teams.home.logo ?? null,
-        away_id: f.teams.away.id,
-        away_name: f.teams.away.name,
-        away_logo: f.teams.away.logo ?? null,
-        home_score: f.goals?.home ?? null,
-        away_score: f.goals?.away ?? null,
-      };
-      if (finishedCodes.has(normalized.status_short)) {
-        results.push(normalized);
-      } else {
-        schedule.push(normalized);
-      }
-    }
-
-    schedule.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    results.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-
-    res.json({
-      source: 'live',
-      plan_note: planNote,
-      league: {
-        id: leagueId,
-        name: standingsWrapper?.name || `League #${leagueId}`,
-        type: 'League',
-        country: standingsWrapper?.country || clubs[0]?.country || '',
-        logo: standingsWrapper?.logo ?? null,
-        flag: standingsWrapper?.flag ?? null,
-        current_season: seasonToUse,
-        seasons: Array.from(new Set([seasonToUse, 2024, 2023, 2022])).sort((a, b) => b - a),
-      },
-      season: seasonToUse,
-      clubs,
-      standings,
-      schedule: schedule.slice(0, 60),
-      results: results.slice(0, 60),
-    });
+    res.json(tsdbPayload);
   } catch (err) {
     next(err);
   }
 });
 
-// ── GET /api/football-data/team/:teamId — National Team or Club Live Fixtures & Info ──
+// ── GET /api/football-data/team/:teamId — National Teams & Clubs (TheSportsDB + Cache) ──
+const NATIONAL_TEAM_META: Record<
+  number,
+  { name: string; tsdbId?: string; logo: string; venue: string; city: string; country: string }
+> = {
+  2386: {
+    name: "Haiti (Grenadye — Men's National Team)",
+    tsdbId: '140175',
+    logo: 'https://r2.thesportsdb.com/images/media/team/badge/gml8wx1598135302.png',
+    venue: 'Stade Sylvio Cator',
+    city: 'Port-au-Prince',
+    country: 'Haiti',
+  },
+  14459: {
+    name: "Haiti Women (Grenadyèz)",
+    logo: 'https://r2.thesportsdb.com/images/media/team/badge/gml8wx1598135302.png',
+    venue: 'Stade Sylvio Cator',
+    city: 'Port-au-Prince',
+    country: 'Haiti',
+  },
+  11003: {
+    name: 'Haiti U-20',
+    logo: 'https://r2.thesportsdb.com/images/media/team/badge/gml8wx1598135302.png',
+    venue: 'Stade Sylvio Cator',
+    city: 'Port-au-Prince',
+    country: 'Haiti',
+  },
+  12508: {
+    name: 'Haiti U-17',
+    logo: 'https://r2.thesportsdb.com/images/media/team/badge/gml8wx1598135302.png',
+    venue: 'Stade Sylvio Cator',
+    city: 'Port-au-Prince',
+    country: 'Haiti',
+  },
+  17875: {
+    name: 'Haiti U-23',
+    logo: 'https://r2.thesportsdb.com/images/media/team/badge/gml8wx1598135302.png',
+    venue: 'Stade Sylvio Cator',
+    city: 'Port-au-Prince',
+    country: 'Haiti',
+  },
+  18954: {
+    name: 'Haiti Women U-17',
+    logo: 'https://r2.thesportsdb.com/images/media/team/badge/gml8wx1598135302.png',
+    venue: 'Stade Sylvio Cator',
+    city: 'Port-au-Prince',
+    country: 'Haiti',
+  },
+};
+
 router.get('/team/:teamId', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const teamId = parseInt(String(req.params.teamId), 10);
@@ -738,354 +942,102 @@ router.get('/team/:teamId', async (req: Request, res: Response, next: NextFuncti
       return next(createError('Invalid team ID', 400));
     }
 
-    if (!getApiKey()) {
-      res.json({
-        source: 'demo',
-        team: null,
-        season: 2024,
-        schedule: [],
-        results: [],
-      });
-      return;
-    }
+    const meta = NATIONAL_TEAM_META[teamId];
+    const tsdbTeamId = meta?.tsdbId || String(teamId);
 
-    interface RawTeamInfo {
-      team: { id: number; name: string; code: string | null; country: string; founded: number | null; national: boolean; logo: string | null };
-      venue?: { name: string | null; city: string | null; capacity: number | null };
-    }
-    interface RawFixtureEntry {
+    const [lastRes, nextRes, lookupRes] = await Promise.all([
+      meta?.tsdbId || !meta
+        ? fetchTheSportsDB<{ results?: TSDBEvent[] }>(`/eventslast.php?id=${encodeURIComponent(tsdbTeamId)}`, 3 * 3600)
+        : Promise.resolve(null),
+      meta?.tsdbId || !meta
+        ? fetchTheSportsDB<{ events?: TSDBEvent[] }>(`/eventsnext.php?id=${encodeURIComponent(tsdbTeamId)}`, 3 * 3600)
+        : Promise.resolve(null),
+      !meta
+        ? fetchTheSportsDB<{ teams?: TSDBTeam[] }>(`/lookupteam.php?id=${encodeURIComponent(tsdbTeamId)}`, 24 * 3600)
+        : Promise.resolve(null),
+    ]);
+
+    let results: NormalizedFixture[] = (lastRes?.results || []).map(mapTSDBEvent);
+    const schedule: NormalizedFixture[] = (nextRes?.events || []).map(mapTSDBEvent);
+
+    // Enrich from any previously cached fixtures in PostgreSQL (e.g. Grenadye / Grenadyèz full match history)
+    const cachedAfFixtures = await getCached<Array<{
       fixture: { id: number; date: string; venue?: { name: string | null }; status: { short: string; long: string } };
-      league: { name?: string | null; round?: string | null; season?: number };
+      league: { name?: string | null; round?: string | null };
       teams: {
         home: { id: number; name: string; logo: string | null };
         away: { id: number; name: string; logo: string | null };
       };
       goals: { home: number | null; away: number | null };
-    }
+    }>>(`af:/fixtures?team=${teamId}&season=2024`, true);
 
-    const teamInfoRes = await fetchApiFootball<RawTeamInfo[]>(
-      `/teams?id=${teamId}`,
-      7 * 24 * 3600
-    );
-    const info = teamInfoRes[0];
-
-    const requestedSeason = parseInt(String(req.query.season || '2024'), 10) || 2024;
-    let seasonToUse = requestedSeason;
-    let planNote: string | null = null;
-    let rawFixtures: RawFixtureEntry[] = [];
-
-    const tryFetchFixtures = async (yr: number) =>
-      fetchApiFootball<RawFixtureEntry[]>(`/fixtures?team=${teamId}&season=${yr}`, 6 * 3600);
-
-    try {
-      rawFixtures = await tryFetchFixtures(seasonToUse);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : '';
-      const rangeMatch = msg.match(/from\s+(\d{4})\s+to\s+(\d{4})/i);
-      if (rangeMatch || /Free plans do not have access to this season/i.test(msg)) {
-        seasonToUse = rangeMatch ? parseInt(rangeMatch[2], 10) : 2024;
-        planNote = `API-Football Free Plan covers seasons 2022–${seasonToUse}. Showing ${seasonToUse} matches.`;
-        rawFixtures = await tryFetchFixtures(seasonToUse).catch(() => []);
-      } else {
-        throw err;
-      }
-    }
-
-    if (rawFixtures.length === 0) {
-      for (const fallbackYr of [2024, 2023, 2022].filter((y) => y !== seasonToUse)) {
-        const alt = await tryFetchFixtures(fallbackYr).catch(() => [] as RawFixtureEntry[]);
-        if (alt.length > 0) {
-          seasonToUse = fallbackYr;
-          rawFixtures = alt;
-          break;
-        }
-      }
-    }
-
-    const finishedCodes = new Set(['FT', 'AET', 'PEN']);
-    const schedule: NormalizedFixture[] = [];
-    const results: NormalizedFixture[] = [];
-
-    for (const f of rawFixtures) {
-      const item: NormalizedFixture = {
-        id: f.fixture.id,
-        date: f.fixture.date,
-        status_short: f.fixture.status?.short || 'NS',
-        status_long: f.fixture.status?.long || 'Scheduled',
-        round: [f.league?.name, f.league?.round].filter(Boolean).join(' · ') || null,
-        venue: f.fixture.venue?.name ?? null,
-        home_id: f.teams.home.id,
-        home_name: f.teams.home.name,
-        home_logo: f.teams.home.logo ?? null,
-        away_id: f.teams.away.id,
-        away_name: f.teams.away.name,
-        away_logo: f.teams.away.logo ?? null,
-        home_score: f.goals?.home ?? null,
-        away_score: f.goals?.away ?? null,
-      };
-      if (finishedCodes.has(item.status_short)) results.push(item);
-      else schedule.push(item);
-    }
-
-    schedule.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    results.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-
-    res.json({
-      source: 'live',
-      plan_note: planNote,
-      season: seasonToUse,
-      team: info
-        ? {
-            id: info.team.id,
-            name: info.team.name,
-            code: info.team.code,
-            country: info.team.country,
-            founded: info.team.founded,
-            national: info.team.national,
-            logo: info.team.logo,
-            venue_name: info.venue?.name ?? null,
-            venue_city: info.venue?.city ?? null,
-            venue_capacity: info.venue?.capacity ?? null,
-          }
-        : null,
-      schedule: schedule.slice(0, 30),
-      results: results.slice(0, 30),
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-// ── POST /api/football-data/sync-championship (Admin) ────────────────────────
-// Syncs Haiti's Championnat National D1 standings & club logos from API-Football
-router.post('/sync-championship', authenticateToken, async (_req: Request, res: Response, next: NextFunction) => {
-  try {
-    if (!getApiKey()) {
-      res.status(400).json({
-        error: 'API_FOOTBALL_KEY is not set in backend/.env. Add a free key from dashboard.api-football.com to enable live sync.',
-      });
-      return;
-    }
-
-    interface RawLeagueItem {
-      league: { id: number; name: string };
-      seasons: Array<{ year: number; current: boolean }>;
-    }
-
-    const haitiLeagues = await fetchApiFootball<RawLeagueItem[]>('/leagues?country=Haiti', 12 * 3600);
-    if (!haitiLeagues.length) {
-      res.status(404).json({ error: 'No Haiti league found in API-Football.' });
-      return;
-    }
-
-    const primary = haitiLeagues[0];
-    const currentSeason =
-      primary.seasons.find((s) => s.current)?.year ||
-      primary.seasons.map((s) => s.year).sort((a, b) => b - a)[0] ||
-      new Date().getFullYear();
-
-    interface RawStandingEntry {
-      group?: string;
-      team: { id: number; name: string; logo: string | null };
-      points: number;
-      all: { played: number; win: number; draw: number; lose: number; goals: { for: number; against: number } };
-    }
-    interface RawStandingsWrapper {
-      league: { standings: RawStandingEntry[][] };
-    }
-
-    let seasonToSync = currentSeason;
-    let standingsRes: RawStandingsWrapper[] = [];
-    try {
-      standingsRes = await fetchApiFootball<RawStandingsWrapper[]>(
-        `/standings?league=${primary.league.id}&season=${seasonToSync}`,
-        1800
-      );
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : '';
-      const rangeMatch = msg.match(/from\s+(\d{4})\s+to\s+(\d{4})/i);
-      if (rangeMatch || /Free plans do not have access to this season/i.test(msg)) {
-        seasonToSync = rangeMatch ? parseInt(rangeMatch[2], 10) : 2024;
-        standingsRes = await fetchApiFootball<RawStandingsWrapper[]>(
-          `/standings?league=${primary.league.id}&season=${seasonToSync}`,
-          1800
-        );
-      } else {
-        throw err;
-      }
-    }
-
-    // Map API-Football Haiti team names/IDs cleanly to our exact 14 local club slugs
-    const HAITI_TEAM_SLUG_MAP: Record<number, string> = {
-      4433: 'fica',
-      4439: 'tempete-fc',
-      4437: 'racing-fc-gonaives',
-      4428: 'baltimore-sc',
-      4438: 'real-hope',
-      4429: 'as-capoise',
-      4431: 'cosmopolites-sc',
-      4435: 'ouanaminthe-fc',
-      4441: 'violette-ac',
-      4446: 'juventus-cayes',
-      4426: 'america-fc',
-      4432: 'don-bosco',
-      4430: 'cavaly-as',
-      4436: 'rc-haitien',
-    };
-
-    // Sync official team logos from /teams first
-    interface RawHaitiTeam {
-      team: { id: number; name: string; logo: string | null };
-    }
-    const teamsRes = await fetchApiFootball<RawHaitiTeam[]>(
-      `/teams?league=${primary.league.id}&season=${seasonToSync}`,
-      24 * 3600
-    ).catch(() => [] as RawHaitiTeam[]);
-
-    let updatedCount = 0;
-    const syncedSlugs = new Set<string>();
-
-    for (const t of teamsRes) {
-      const targetSlug = HAITI_TEAM_SLUG_MAP[t.team.id];
-      if (!targetSlug || !t.team.logo) continue;
-      const r = await pool.query(
-        `UPDATE championship_clubs SET logo_url = $1, updated_at = NOW() WHERE slug = $2 RETURNING id`,
-        [t.team.logo, targetSlug]
-      );
-      if (r.rows.length > 0) syncedSlugs.add(targetSlug);
-    }
-
-    const groups = standingsRes[0]?.league?.standings || [];
-    for (const groupArr of groups) {
-      for (const row of groupArr) {
-        const targetSlug = HAITI_TEAM_SLUG_MAP[row.team.id];
-        const matchRes = targetSlug
-          ? await pool.query(
-              `UPDATE championship_clubs
-               SET played = $1, won = $2, drawn = $3, lost = $4, goals_for = $5, goals_against = $6, points = $7,
-                   logo_url = COALESCE(NULLIF($8, ''), logo_url),
-                   updated_at = NOW()
-               WHERE slug = $9
-               RETURNING id`,
-              [
-                row.all.played,
-                row.all.win,
-                row.all.draw,
-                row.all.lose,
-                row.all.goals.for,
-                row.all.goals.against,
-                row.points,
-                row.team.logo || '',
-                targetSlug,
-              ]
-            )
-          : await pool.query(
-              `UPDATE championship_clubs
-               SET played = $1, won = $2, drawn = $3, lost = $4, goals_for = $5, goals_against = $6, points = $7,
-                   logo_url = COALESCE(NULLIF($8, ''), logo_url),
-                   updated_at = NOW()
-               WHERE LOWER(name) = LOWER($9)
-               RETURNING id`,
-              [
-                row.all.played,
-                row.all.win,
-                row.all.draw,
-                row.all.lose,
-                row.all.goals.for,
-                row.all.goals.against,
-                row.points,
-                row.team.logo || '',
-                row.team.name,
-              ]
-            );
-        if (matchRes.rows.length > 0) {
-          updatedCount += 1;
-          if (targetSlug) syncedSlugs.add(targetSlug);
-        }
-      }
-    }
-
-    // Also sync REAL Haiti matches (fixtures & results) from API-Football into championship_matches!
-    interface RawHaitiFixture {
-      fixture: { id: number; date: string; venue?: { name: string | null }; status: { short: string } };
-      league: { round?: string | null };
-      teams: { home: { id: number }; away: { id: number } };
-      goals: { home: number | null; away: number | null };
-    }
-    const fixturesRes = await fetchApiFootball<RawHaitiFixture[]>(
-      `/fixtures?league=${primary.league.id}&season=${seasonToSync}`,
-      3 * 3600
-    ).catch(() => [] as RawHaitiFixture[]);
-
-    const localClubsRes = await pool.query<{ id: string; slug: string; group_name: string }>(
-      'SELECT id, slug, group_name FROM championship_clubs'
-    );
-    const localBySlug = new Map(localClubsRes.rows.map((r) => [r.slug, r]));
-
-    const mappedFixtures = fixturesRes
-      .map((f) => {
-        const hSlug = HAITI_TEAM_SLUG_MAP[f.teams.home.id];
-        const aSlug = HAITI_TEAM_SLUG_MAP[f.teams.away.id];
-        const homeClub = hSlug ? localBySlug.get(hSlug) : undefined;
-        const awayClub = aSlug ? localBySlug.get(aSlug) : undefined;
-        if (!homeClub || !awayClub || homeClub.id === awayClub.id) return null;
-
-        const st = f.fixture.status?.short || 'NS';
-        const status =
-          ['FT', 'AET', 'PEN'].includes(st)
-            ? 'finished'
-            : ['1H', '2H', 'HT', 'ET', 'P', 'LIVE'].includes(st)
-              ? 'live'
-              : ['PST', 'CANC', 'ABD', 'SUSP'].includes(st)
-                ? 'postponed'
-                : 'scheduled';
-
-        return {
-          season: `${seasonToSync}`,
-          group_name: homeClub.group_name === awayClub.group_name ? homeClub.group_name : 'Championship',
-          matchday: f.league?.round || null,
-          home_club_id: homeClub.id,
-          away_club_id: awayClub.id,
-          match_date: f.fixture.date,
-          venue: f.fixture.venue?.name || null,
-          status,
+    if (Array.isArray(cachedAfFixtures) && cachedAfFixtures.length > 0) {
+      const seenDates = new Set(results.map((r) => String(r.date).slice(0, 10)));
+      for (const f of cachedAfFixtures) {
+        const day = String(f.fixture.date).slice(0, 10);
+        if (seenDates.has(day)) continue;
+        seenDates.add(day);
+        const mapped: NormalizedFixture = {
+          id: f.fixture.id,
+          date: f.fixture.date,
+          status_short: f.fixture.status?.short || 'FT',
+          status_long: f.fixture.status?.long || 'Match Finished',
+          round: [f.league?.name, f.league?.round].filter(Boolean).join(' · ') || null,
+          venue: f.fixture.venue?.name ?? null,
+          home_id: f.teams.home.id,
+          home_name: f.teams.home.name,
+          home_logo: f.teams.home.logo ?? null,
+          away_id: f.teams.away.id,
+          away_name: f.teams.away.name,
+          away_logo: f.teams.away.logo ?? null,
           home_score: f.goals?.home ?? null,
           away_score: f.goals?.away ?? null,
         };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-
-    let syncedMatchesCount = 0;
-    if (mappedFixtures.length > 0) {
-      await pool.query('DELETE FROM championship_matches');
-      for (const m of mappedFixtures) {
-        await pool.query(
-          `INSERT INTO championship_matches
-            (season, group_name, matchday, home_club_id, away_club_id, match_date, venue, status, home_score, away_score)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-          [
-            m.season,
-            m.group_name,
-            m.matchday,
-            m.home_club_id,
-            m.away_club_id,
-            m.match_date,
-            m.venue,
-            m.status,
-            m.home_score,
-            m.away_score,
-          ]
-        );
-        syncedMatchesCount += 1;
+        if (['FT', 'AET', 'PEN'].includes(mapped.status_short)) results.push(mapped);
+        else schedule.push(mapped);
       }
     }
 
+    results = results.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    schedule.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+
+    const lookupTeam = lookupRes?.teams?.[0];
     res.json({
-      message: `Synced ${Math.max(updatedCount, syncedSlugs.size)} Haiti club(s) & ${syncedMatchesCount} real match(es) from ${primary.league.name} (${seasonToSync}).`,
-      league: primary.league.name,
-      season: seasonToSync,
-      updated: Math.max(updatedCount, syncedSlugs.size),
-      matches_synced: syncedMatchesCount,
+      source: 'live',
+      provider: 'TheSportsDB',
+      plan_note: null,
+      season: new Date().getFullYear(),
+      team: meta
+        ? {
+            id: teamId,
+            name: meta.name,
+            code: 'HTI',
+            country: meta.country,
+            founded: 1904,
+            national: true,
+            logo: meta.logo,
+            venue_name: meta.venue,
+            venue_city: meta.city,
+            venue_capacity: 15000,
+          }
+        : lookupTeam
+          ? {
+              id: teamId,
+              name: lookupTeam.strTeam,
+              code: lookupTeam.strTeamShort || null,
+              country: lookupTeam.strCountry || '',
+              founded: lookupTeam.intFormedYear ? parseInt(lookupTeam.intFormedYear, 10) || null : null,
+              national: false,
+              logo: lookupTeam.strBadge || null,
+              venue_name: lookupTeam.strStadium || null,
+              venue_city: lookupTeam.strLocation || null,
+              venue_capacity: lookupTeam.intStadiumCapacity
+                ? parseInt(lookupTeam.intStadiumCapacity, 10) || null
+                : null,
+            }
+          : null,
+      schedule: schedule.slice(0, 30),
+      results: results.slice(0, 30),
     });
   } catch (err) {
     next(err);
@@ -1103,4 +1055,3 @@ router.delete('/cache', authenticateToken, async (_req: Request, res: Response, 
 });
 
 export default router;
-
