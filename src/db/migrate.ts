@@ -338,6 +338,9 @@ const migration = `
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
   );
   CREATE INDEX IF NOT EXISTS idx_football_api_cache_expires ON football_api_cache(expires_at);
+
+  -- Video URL support for articles/interviews (Facebook embed, YouTube, Vimeo, or uploaded video)
+  ALTER TABLE articles ADD COLUMN IF NOT EXISTS video_url TEXT;
 `;
 
 async function migrate() {

@@ -96,8 +96,48 @@ async function seedDemo() {
     const nadiaId = authorBySlug.get('nadia-jean-baptiste') || fallbackAuthor;
 
     // 2. Articles for Interviews, Analysis, and History
-    const demoArticles = [
+    const demoArticles: Array<{
+      title: string;
+      slug: string;
+      excerpt: string | null;
+      content: string;
+      category: string;
+      section: string;
+      subsection: string | null;
+      status: string;
+      cover_image: string | null;
+      video_url?: string | null;
+      image_caption: string | null;
+      image_credit: string | null;
+      author_id: string;
+      is_featured: boolean;
+      tags: string[];
+      language: string;
+      published_at: string;
+    }> = [
       // INTERVIEWS
+      {
+        title: 'Yon ti mo ankourajman 🔥🇭🇹',
+        slug: 'yon-ti-mo-ankourajman-jerrynho',
+        excerpt:
+          'Jerrynho te pase bay jwè yo vizit ak anpil motivasyon. Li fè yo konnen li fyè de tout ekip la, kèlkeswa rezilta a.\nTravay la, detèminasyon an ak lanmou pou drapo a se sa ki pi enpòtan! 💪🏽🇭🇹\nAnn kenbe tèt — ansanm nou fò !',
+        content:
+          'Jerrynho te pase bay jwè yo vizit ak anpil motivasyon. Li fè yo konnen li fyè de tout ekip la, kèlkeswa rezilta a.\nTravay la, detèminasyon an ak lanmou pou drapo a se sa ki pi enpòtan! 💪🏽🇭🇹\nAnn kenbe tèt — ansanm nou fò !',
+        category: 'INTERVIEWS',
+        section: 'interviews',
+        subsection: null,
+        status: 'published',
+        cover_image: null,
+        video_url:
+          'https://www.facebook.com/plugins/video.php?height=314&href=https%3A%2F%2Fwww.facebook.com%2Freel%2F854851320463687%2F&show_text=false&width=560&t=0',
+        image_caption: null,
+        image_credit: null,
+        author_id: jerryId,
+        is_featured: true,
+        tags: ['jw9sports', 'interviews', 'grenadye'],
+        language: 'ht',
+        published_at: daysFromNow(0),
+      },
       {
         title: 'Exclusive: Duckens Nazon on Leading the Grenadye Toward the 2026 World Cup',
         slug: 'exclusive-duckens-nazon-leading-grenadye-2026-world-cup',
@@ -108,9 +148,9 @@ async function seedDemo() {
         section: 'interviews',
         subsection: null,
         status: 'published',
-        cover_image: 'https://images.unsplash.com/photo-1574629810360-7efbbe195018?w=1200&h=700&fit=crop',
-        image_caption: 'Grenadye training session ahead of CONCACAF qualifiers',
-        image_credit: 'JW9 Sports Archive',
+        cover_image: null,
+        image_caption: null,
+        image_credit: null,
         author_id: jerryId,
         is_featured: true,
         tags: ['jw9sports', 'interviews', 'exclusive', 'grenadye', 'world-cup'],
@@ -127,9 +167,9 @@ async function seedDemo() {
         section: 'interviews',
         subsection: null,
         status: 'published',
-        cover_image: 'https://images.unsplash.com/photo-1517466787929-bc90951d0974?w=1200&h=700&fit=crop',
-        image_caption: 'Matchday focus under the floodlights',
-        image_credit: 'JW9 Sports',
+        cover_image: null,
+        image_caption: null,
+        image_credit: null,
         author_id: nadiaId,
         is_featured: false,
         tags: ['jw9sports', 'interviews', 'grenadyez', 'exclusive'],
@@ -146,9 +186,9 @@ async function seedDemo() {
         section: 'interviews',
         subsection: null,
         status: 'published',
-        cover_image: 'https://images.unsplash.com/photo-1526232761682-d26e03ac148e?w=1200&h=700&fit=crop',
-        image_caption: 'Youth players training on the touchline',
-        image_credit: 'JW9 Media',
+        cover_image: null,
+        image_caption: null,
+        image_credit: null,
         author_id: jerryId,
         is_featured: false,
         tags: ['jw9sports', 'interviews', 'youth', 'academy'],
@@ -164,9 +204,9 @@ async function seedDemo() {
         section: 'interviews',
         subsection: null,
         status: 'draft',
-        cover_image: 'https://images.unsplash.com/photo-1551958219-acbc608c6377?w=1200&h=700&fit=crop',
-        image_caption: 'Goalkeeper diving drill',
-        image_credit: 'JW9 Media',
+        cover_image: null,
+        image_caption: null,
+        image_credit: null,
         author_id: nadiaId,
         is_featured: false,
         tags: ['jw9sports', 'interviews'],
@@ -428,12 +468,12 @@ async function seedDemo() {
       await client.query(
         `INSERT INTO articles
           (title, slug, excerpt, content, category, section, subsection, status,
-           cover_image, image_caption, image_credit, author_id, is_featured, tags, language, published_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+           cover_image, video_url, image_caption, image_credit, author_id, is_featured, tags, language, published_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
          ON CONFLICT (slug) DO NOTHING`,
         [
           a.title, a.slug, a.excerpt, a.content, a.category, a.section, a.subsection, a.status,
-          a.cover_image, a.image_caption, a.image_credit, a.author_id, a.is_featured, a.tags, a.language, a.published_at,
+          a.cover_image, a.video_url ?? null, a.image_caption, a.image_credit, a.author_id, a.is_featured, a.tags, a.language, a.published_at,
         ]
       );
     }

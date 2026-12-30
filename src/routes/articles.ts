@@ -59,6 +59,7 @@ function mapArticleRow(row: Record<string, unknown>) {
     subsection: row.subsection || null,
     status: row.status || 'published',
     cover_image: row.cover_image,
+    video_url: row.video_url || null,
     image_caption: row.image_caption,
     image_credit: row.image_credit,
     is_featured: row.is_featured,
@@ -571,6 +572,7 @@ router.get(
         subsection: row.subsection || null,
         status: row.status || 'published',
         cover_image: row.cover_image,
+        video_url: row.video_url || null,
         image_caption: row.image_caption,
         image_credit: row.image_credit,
         sources: row.sources || [],
@@ -603,7 +605,7 @@ router.post(
   [
     body('title').isString().trim().notEmpty().isLength({ max: 500 }),
     body('slug').isString().trim().notEmpty().isLength({ max: 500 }),
-    body('content').isString().notEmpty(),
+    body('content').optional({ nullable: true }).isString(),
     body('category').isIn(['NEWS', 'INTERVIEWS', 'ANALYSIS']),
     body('author_id').isUUID().withMessage('Please select a valid author'),
     body('section').optional({ nullable: true }).isIn(VALID_SECTIONS),
@@ -611,6 +613,7 @@ router.post(
     body('status').optional().isIn(['published', 'draft']),
     body('excerpt').optional({ nullable: true }).isString(),
     body('cover_image').optional({ nullable: true }).isString(),
+    body('video_url').optional({ nullable: true }).isString(),
     body('image_caption').optional({ nullable: true }).isString(),
     body('image_credit').optional({ nullable: true }).isString(),
     body('sources').optional().isArray(),
@@ -624,12 +627,17 @@ router.post(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const {
-        title, slug, excerpt, content, category, cover_image,
+        title, slug, excerpt, content, category, cover_image, video_url,
         image_caption, image_credit, sources, author_id,
         is_featured, tags, language, published_at,
         section: rawSection, subsection: rawSubsection, status: rawStatus,
         broadcast_ticker,
       } = req.body;
+
+      const finalContent = String(content || excerpt || '').trim();
+      if (!finalContent) {
+        return next(createError('Content or description is required', 400));
+      }
 
       // Verify author exists
       const authorCheck = await pool.query('SELECT id FROM authors WHERE id = $1', [author_id]);
@@ -658,20 +666,21 @@ router.post(
       const result = await pool.query(
         `INSERT INTO articles
           (title, slug, excerpt, content, category, section, subsection, status,
-           cover_image, image_caption, image_credit, sources, author_id,
+           cover_image, video_url, image_caption, image_credit, sources, author_id,
            is_featured, tags, language, published_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17::timestamptz, NOW()))
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18::timestamptz, NOW()))
          RETURNING *`,
         [
           title,
           slug,
           excerpt || null,
-          content,
+          finalContent,
           category,
           section,
           subsection,
           status,
-          cover_image || null,
+          section === 'interviews' ? null : (cover_image || null),
+          video_url ? String(video_url).trim() : null,
           image_caption || null,
           image_credit || null,
           JSON.stringify(normalizedSources),
@@ -750,7 +759,7 @@ router.patch(
       const allowedFields = [
         'title', 'slug', 'excerpt', 'content', 'category',
         'section', 'subsection', 'status', 'author_id',
-        'cover_image', 'image_caption', 'image_credit',
+        'cover_image', 'video_url', 'image_caption', 'image_credit',
         'sources', 'is_featured', 'published_at', 'tags', 'language',
       ];
 
@@ -764,7 +773,7 @@ router.patch(
           if (field === 'sources') {
             values.push(JSON.stringify(bodyData[field]));
           } else if (
-            ['excerpt', 'cover_image', 'image_caption', 'image_credit', 'subsection'].includes(field) &&
+            ['excerpt', 'cover_image', 'video_url', 'image_caption', 'image_credit', 'subsection'].includes(field) &&
             bodyData[field] === ''
           ) {
             values.push(null);
